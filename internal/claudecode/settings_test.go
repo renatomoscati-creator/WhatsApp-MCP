@@ -479,3 +479,25 @@ func TestGateProblem(t *testing.T) {
 		t.Fatalf("invalid JSON: %q", why)
 	}
 }
+
+// Registers needs both this program's hook and an allow rule of the server.
+func TestRegisters(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "bin", "whatsapp-mcp.exe")
+	file := filepath.Join(dir, "settings.json")
+	if Registers(file, exe, "whatsapp-dev") {
+		t.Fatal("no file registers")
+	}
+	if err := Register(file, exe, "whatsapp"); err != nil {
+		t.Fatal(err)
+	}
+	if Registers(file, exe, "whatsapp-dev") {
+		t.Error("another server's registration counts")
+	}
+	if !Registers(file, exe, "whatsapp") {
+		t.Error("own registration not seen")
+	}
+	if Registers(file, filepath.Join(dir, "other", "whatsapp-mcp.exe"), "whatsapp") {
+		t.Error("another program's hooks count")
+	}
+}

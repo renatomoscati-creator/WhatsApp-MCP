@@ -25,11 +25,12 @@ func TestSyncClaudeSettings(t *testing.T) {
 	}
 	exe := filepath.Join(dir, "bin-dev", exeName)
 	name := mcpServerName(cfg.Profile)
-	stale, current, gone, unrecorded := filepath.Join(dir, "stale"), filepath.Join(dir, "current"), filepath.Join(dir, "gone"), filepath.Join(dir, "unrecorded")
-	register := func(d string, matcher string) string {
+	stale, current, gone := filepath.Join(dir, "stale"), filepath.Join(dir, "current"), filepath.Join(dir, "gone")
+	other, unrecorded := filepath.Join(dir, "other"), filepath.Join(dir, "unrecorded")
+	register := func(d, server, matcher string) string {
 		t.Helper()
 		file := filepath.Join(d, "settings.json")
-		if err := claudecode.Register(file, exe, name); err != nil {
+		if err := claudecode.Register(file, exe, server); err != nil {
 			t.Fatal(err)
 		}
 		b, _ := os.ReadFile(file)
@@ -38,15 +39,18 @@ func TestSyncClaudeSettings(t *testing.T) {
 		}
 		return file
 	}
-	staleFile := register(stale, hooks.FirstPreToolMatcher)
-	currentFile := register(current, hooks.PreToolMatcher)
-	unrecordedFile := register(unrecorded, hooks.FirstPreToolMatcher)
+	staleFile := register(stale, name, hooks.FirstPreToolMatcher)
+	currentFile := register(current, name, hooks.PreToolMatcher)
+	otherFile := register(other, mcpServerName(config.ProfileProd), hooks.FirstPreToolMatcher)
+	unrecordedFile := register(unrecorded, name, hooks.FirstPreToolMatcher)
 	for _, d := range []string{stale, current, gone} {
 		if err := config.RecordClaudeDir(cfg.DataDir, d); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("CLAUDE_CONFIG_DIR", unrecorded)
+	// A folder that registers only another profile is checked, never
+	// adopted or rewritten.
+	t.Setenv("CLAUDE_CONFIG_DIR", other)
 	currentBefore, _ := os.ReadFile(currentFile)
 	var out bytes.Buffer
 	syncClaudeSettings(cfg, exe, &out)
@@ -56,7 +60,7 @@ func TestSyncClaudeSettings(t *testing.T) {
 	if after, _ := os.ReadFile(currentFile); string(after) != string(currentBefore) {
 		t.Error("current settings rewritten")
 	}
-	if why := claudecode.GateProblem(unrecordedFile); why == "" {
+	if why := claudecode.GateProblem(otherFile); why == "" {
 		t.Error("settings of a folder not recorded rewritten")
 	}
 	dirs, err := config.LoadClaudeDirs(cfg.DataDir)
@@ -66,7 +70,7 @@ func TestSyncClaudeSettings(t *testing.T) {
 	for _, want := range []string{
 		"Claude Code settings " + staleFile + " updated to this version",
 		"Claude config folder " + gone + " has no settings.json: dropped from the record.",
-		"Claude Code settings in " + unrecorded + " are older than this version: run `whatsapp-mcp setup-claude --profile dev`",
+		"Claude Code settings in " + other + " are older than this version: run `whatsapp-mcp setup-claude --profile dev`",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, out.String())
@@ -74,5 +78,21 @@ func TestSyncClaudeSettings(t *testing.T) {
 	}
 	if strings.Contains(out.String(), current) {
 		t.Errorf("output names the current folder:\n%s", out.String())
+	}
+
+	// A folder that registers this profile with the program the hooks run
+	// joins the record and is brought up to date.
+	t.Setenv("CLAUDE_CONFIG_DIR", unrecorded)
+	out.Reset()
+	syncClaudeSettings(cfg, exe, &out)
+	if why := claudecode.GateProblem(unrecordedFile); why != "" {
+		t.Errorf("adopted settings not updated: %s\n%s", why, out.String())
+	}
+	dirs, err = config.LoadClaudeDirs(cfg.DataDir)
+	if err != nil || len(dirs) != 3 || !config.SameDir(dirs[2], unrecorded) {
+		t.Errorf("record after adoption: %v %v", dirs, err)
+	}
+	if want := "Claude config folder " + unrecorded + " registers this profile: recorded"; !strings.Contains(out.String(), want) {
+		t.Errorf("output lacks %q:\n%s", want, out.String())
 	}
 }

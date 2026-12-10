@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -344,23 +345,82 @@ func withoutOurHooks(hs *object, ev string) ([]any, error) {
 	return out, nil
 }
 
-// isOurHook reports whether a hook runs the program whatsapp-mcp(.exe), in
-// exec form or as the first word of a shell command line.
-func isOurHook(h any) bool {
+// Registers reports whether the settings file at file registers server
+// with exe: a whatsapp-mcp hook that runs exe and an allow rule for one of
+// server's tools. Any other registration, such as another profile's alone
+// or another copy of the program, is not this one. It only reads.
+func Registers(file, exe, server string) bool {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return false
+	}
+	root, err := parseObject(b)
+	if err != nil {
+		return false
+	}
+	perms, _ := root.vals["permissions"].(*object)
+	var allow []any
+	if perms != nil {
+		allow, _ = perms.vals["allow"].([]any)
+	}
+	if !slices.ContainsFunc(allow, func(r any) bool {
+		s, _ := r.(string)
+		return strings.HasPrefix(s, "mcp__"+server+"__")
+	}) {
+		return false
+	}
+	hs, _ := root.vals["hooks"].(*object)
+	if hs == nil {
+		return false
+	}
+	for _, ev := range hs.keys {
+		l, _ := hs.vals[ev].([]any)
+		for _, g := range l {
+			group, _ := g.(*object)
+			if group == nil {
+				continue
+			}
+			inner, _ := group.vals["hooks"].([]any)
+			for _, h := range inner {
+				if isOurHook(h) && samePath(hookProgram(h), exe) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// samePath compares two program paths, ignoring case where the file
+// system does and the slash style.
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(filepath.FromSlash(a)), filepath.Clean(filepath.FromSlash(b))
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// hookProgram is the program a hook runs, in exec form or as the first
+// word of a shell command line; "" when it has no command.
+func hookProgram(h any) string {
 	o, ok := h.(*object)
 	if !ok {
-		return false
+		return ""
 	}
 	v, _ := o.get("command")
-	cmd, ok := v.(string)
-	if !ok {
-		return false
-	}
+	cmd, _ := v.(string)
 	prog := strings.TrimSpace(cmd)
 	if _, exec := o.get("args"); !exec {
 		prog = firstWord(prog)
 	}
-	base := strings.ToLower(path.Base(strings.ReplaceAll(prog, `\`, "/")))
+	return prog
+}
+
+// isOurHook reports whether a hook runs the program whatsapp-mcp(.exe), in
+// exec form or as the first word of a shell command line.
+func isOurHook(h any) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(hookProgram(h), `\`, "/")))
 	return base == "whatsapp-mcp" || base == "whatsapp-mcp.exe"
 }
 

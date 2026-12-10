@@ -261,13 +261,28 @@ func hookExeFor(exe string) string {
 // when they differ from what this version registers or the send gate is
 // not the current one. A recorded folder without a settings.json is
 // dropped from the record. The folder this command runs under
-// (CLAUDE_CONFIG_DIR), when not recorded, is only checked: setup-claude
+// (CLAUDE_CONFIG_DIR), when not recorded, joins the record when its
+// settings already register this profile with the program the hooks run
+// (claudecode.Registers); any other folder is only checked: setup-claude
 // registers it. A failure is reported and the install goes on.
 func syncClaudeSettings(cfg *config.Config, exe string, out io.Writer) {
 	hookExe, name := hookExeFor(exe), mcpServerName(cfg.Profile)
 	dirs, err := config.LoadClaudeDirs(cfg.DataDir)
 	if err != nil {
 		fmt.Fprintf(out, "Could not read the Claude config folders setup-claude recorded: %v\n", err)
+	}
+	if dir, err := claudecode.ConfigDir(); err == nil && !slices.ContainsFunc(dirs, func(d string) bool { return config.SameDir(d, dir) }) {
+		switch {
+		case claudecode.Registers(filepath.Join(dir, "settings.json"), hookExe, name):
+			if err := config.RecordClaudeDir(cfg.DataDir, dir); err != nil {
+				fmt.Fprintf(out, "Could not record the Claude config folder %s: %v\n", dir, err)
+				break
+			}
+			fmt.Fprintf(out, "Claude config folder %s registers this profile: recorded, so install and update keep it current.\n", dir)
+			dirs = append(dirs, dir)
+		default:
+			checkUnrecorded(cfg, dir, hookExe, name, out)
+		}
 	}
 	for _, dir := range dirs {
 		settings := filepath.Join(dir, "settings.json")
@@ -296,10 +311,11 @@ func syncClaudeSettings(cfg *config.Config, exe string, out io.Writer) {
 		}
 		fmt.Fprintf(out, "Claude Code settings %s updated to this version (%s): restart Claude Code.\n", settings, strings.Join(drift, "; "))
 	}
-	dir, err := claudecode.ConfigDir()
-	if err != nil || slices.ContainsFunc(dirs, func(d string) bool { return config.SameDir(d, dir) }) {
-		return
-	}
+}
+
+// checkUnrecorded says when the settings of dir, a Claude config folder not
+// recorded for the profile, are older than this version.
+func checkUnrecorded(cfg *config.Config, dir, hookExe, name string, out io.Writer) {
 	drift, err := claudecode.Check(filepath.Join(dir, "settings.json"), hookExe, name)
 	if err != nil {
 		fmt.Fprintf(out, "Could not check the Claude Code settings in %s: %v\n", dir, err)

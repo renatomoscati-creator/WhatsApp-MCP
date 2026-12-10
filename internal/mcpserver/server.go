@@ -67,6 +67,9 @@ type Server struct {
 	ClaudeDir string
 	// Updates names a newer release at the top of every result; nil: never.
 	Updates UpdateSource
+	// ProbeGate checks that a hook program gates a tool it does not know;
+	// nil: hooks.ProbeGate.
+	ProbeGate func(exe string) error
 
 	sendMu   sync.Mutex  // one send at a time: idempotency keys stay exact
 	closing  atomic.Bool // the daemon is stopping: new sends are refused (Drain)

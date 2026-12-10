@@ -238,21 +238,28 @@ func Check(file, exe, server string) ([]string, error) {
 }
 
 // GateProblem says why the settings file at file does not run the current
-// send gate on every tool PreToolMatcher reaches: no file, no whatsapp-mcp
-// PreToolUse hook running "hook pre-tool" with "onFailure": "block" under
-// PreToolMatcher (an earlier matcher reaches fewer tools). "" when it does.
-// It only reads.
+// send gate on every tool PreToolMatcher reaches (Gate), "" when it does.
 func GateProblem(file string) string {
+	_, problem := Gate(file)
+	return problem
+}
+
+// Gate reads the send gate the settings file at file registers: the
+// program its whatsapp-mcp PreToolUse hook runs with "hook pre-tool" and
+// "onFailure": "block" under PreToolMatcher, or why there is none (no
+// file, no such hook, or one under an earlier matcher, which reaches fewer
+// tools). It only reads.
+func Gate(file string) (exe, problem string) {
 	b, err := os.ReadFile(file)
 	if errors.Is(err, fs.ErrNotExist) {
-		return file + " does not exist"
+		return "", file + " does not exist"
 	}
 	if err != nil {
-		return "cannot read " + file + ": " + err.Error()
+		return "", "cannot read " + file + ": " + err.Error()
 	}
 	root, err := parseObject(b)
 	if err != nil {
-		return file + " is not valid JSON"
+		return "", file + " is not valid JSON"
 	}
 	hs, _ := root.vals["hooks"].(*object)
 	var groups []any
@@ -276,15 +283,15 @@ func GateProblem(file string) string {
 				continue
 			}
 			registered = true
-			if group.vals["matcher"] == hooks.PreToolMatcher && o.vals["onFailure"] == "block" {
-				return ""
+			if cmd, _ := o.vals["command"].(string); group.vals["matcher"] == hooks.PreToolMatcher && o.vals["onFailure"] == "block" {
+				return cmd, ""
 			}
 		}
 	}
 	if !registered {
-		return file + " registers no send gate"
+		return "", file + " registers no send gate"
 	}
-	return file + " registers an older send gate"
+	return "", file + " registers an older send gate"
 }
 
 // sameJSON reports whether two values encode to the same JSON, whatever

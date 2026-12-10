@@ -2,12 +2,14 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -61,7 +63,16 @@ func TestEveryActingToolIsGatedByEveryMatcher(t *testing.T) {
 // folder setup-claude recorded registers that gate. Tools the first
 // release's matcher reaches run either way.
 func TestStaleGateRefusesNewActingTools(t *testing.T) {
-	s := &Server{Profile: "dev", DataDir: filepath.Join(t.TempDir(), "dev"), Version: "test"}
+	var probeErr error
+	probes := 0
+	s := &Server{Profile: "dev", DataDir: filepath.Join(t.TempDir(), "dev"), Version: "test",
+		ProbeGate: func(exe string) error {
+			probes++
+			if exe != `C:/x/whatsapp-mcp.exe` {
+				t.Errorf("probed %s", exe)
+			}
+			return probeErr
+		}}
 	srv := s.NewMCP()
 	ran := map[string]int{}
 	for _, name := range []string{"whatsapp_group_create", "whatsapp_send_fake"} {
@@ -121,13 +132,19 @@ func TestStaleGateRefusesNewActingTools(t *testing.T) {
 	}
 	fresh, _ := os.ReadFile(file)
 	stale := strings.Replace(string(fresh), hooks.PreToolMatcher, hooks.FirstPreToolMatcher, 1)
+	writes := 0
 	write := func(b string) {
 		t.Helper()
 		if err := os.WriteFile(file, []byte(b), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		// A new modification time for every write, whatever the clock's tick.
+		writes++
+		at := time.Now().Add(time.Duration(writes) * time.Minute)
+		if err := os.Chtimes(file, at, at); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// The two versions differ in size: each write changes the signature.
 	write(stale)
 	if err := config.RecordClaudeDir(s.DataDir, dir); err != nil {
 		t.Fatal(err)
@@ -140,12 +157,29 @@ func TestStaleGateRefusesNewActingTools(t *testing.T) {
 	write(string(fresh))
 	allowed()
 
+	// Calls while nothing changed probe the hook program once.
+	before := probes
+	allowed()
+	allowed()
+	if probes != before {
+		t.Fatalf("probed %d times with nothing changed", probes-before)
+	}
+	// Current settings that run an older hook program.
+	probeErr = errors.New("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass")
+	write(stale)
+	write(string(fresh))
+	refused("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass")
+	probeErr = nil
+	write(stale)
+	write(string(fresh))
+	allowed()
+
 	gone := filepath.Join(t.TempDir(), ".claude-work")
 	if err := config.RecordClaudeDir(s.DataDir, gone); err != nil {
 		t.Fatal(err)
 	}
 	refused(filepath.Join(gone, "settings.json") + " does not exist")
-	if ran["whatsapp_group_create"] != 2 || ran["whatsapp_send_fake"] != 1 {
+	if ran["whatsapp_group_create"] != 5 || ran["whatsapp_send_fake"] != 1 {
 		t.Fatalf("runs: %v", ran)
 	}
 }

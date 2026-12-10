@@ -492,7 +492,7 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 	}
 
 	var b strings.Builder
-	done, stopped := 0, false
+	done, stopped, unconfirmed := 0, false, false
 	for _, st := range steps {
 		if stopped {
 			fmt.Fprintf(&b, "- %s: not tried\n", st.what)
@@ -507,7 +507,7 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 			stopped = true
 			fmt.Fprintf(&b, "- %s: not changed: %s\n", st.what, rateLimitText)
 		case mayHaveActed(err):
-			stopped = true
+			stopped, unconfirmed = true, true
 			fmt.Fprintf(&b, "- %s: not confirmed (%v): it may have changed; check with whatsapp_read_chat before trying again\n", st.what, err)
 		default:
 			fmt.Fprintf(&b, "- %s: not changed: %v\n", st.what, err)
@@ -523,11 +523,17 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 			}
 		}
 	}
-	head := fmt.Sprintf("Changed %s, %d of %d changes made:\n", g.label, done, len(steps))
-	if done == 0 {
-		return errResult("%s: %s:\n%s", not, g.label, strings.TrimRight(b.String(), "\n"))
+	body := strings.TrimRight(b.String(), "\n")
+	switch {
+	case unconfirmed:
+		// One change may have been made: never a plain "Not changed".
+		res := textResult(fmt.Sprintf("Not confirmed: %s, %d of %d changes made and one more may have been:\n%s", g.label, done, len(steps), body))
+		res.IsError = done == 0
+		return res, nil
+	case done == 0:
+		return errResult("%s: %s:\n%s", not, g.label, body)
 	}
-	return textResult(head + strings.TrimRight(b.String(), "\n")), nil
+	return textResult(fmt.Sprintf("Changed %s, %d of %d changes made:\n%s", g.label, done, len(steps), body)), nil
 }
 
 // ---- whatsapp_group_members ----

@@ -563,6 +563,27 @@ func TestGroupUpdateStopsOnRateLimit(t *testing.T) {
 	}
 }
 
+// A step WhatsApp may have carried out makes the header unconfirmed,
+// whether or not an earlier step was made: never "Not changed".
+func TestGroupUpdateUnconfirmedHeader(t *testing.T) {
+	g := newGroupEnv(t)
+	g.groups.calcetto(true)
+	lost := &whatsmeow.DisconnectedError{Action: "set group name"}
+	g.groups.errs = map[string]error{"name": lost}
+	text, isErr := call(t, g.cs, toolGroupUpdate, map[string]any{"chat": "Calcetto", "name": "x", "description": "d"})
+	if !isErr || strings.Contains(text, "Not changed") {
+		t.Fatalf("first step unconfirmed: %v\n%s", isErr, text)
+	}
+	mustContain(t, text, "Not confirmed: ", "0 of 2 changes made and one more may have been", "- name: not confirmed", "- description: not tried")
+	g.groups.errs = nil
+	g.groups.topicErr = lost
+	text, isErr = call(t, g.cs, toolGroupUpdate, map[string]any{"chat": "Calcetto", "name": "y", "description": "d"})
+	if isErr || strings.HasPrefix(text, "Changed") {
+		t.Fatalf("second step unconfirmed: %v\n%s", isErr, text)
+	}
+	mustContain(t, text, "Not confirmed: ", "1 of 2 changes made and one more may have been", "- name: set to ", "- description: not confirmed")
+}
+
 // Remove, promote and demote act on a member under the JID the group lists
 // them by: in a group of LIDs, the LID, even when named by number.
 func TestGroupMembersChange(t *testing.T) {

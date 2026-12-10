@@ -258,9 +258,9 @@ func hookExeFor(exe string) string {
 // syncClaudeSettings brings the Claude Code settings the profile was
 // registered in up to this version: in every Claude config folder
 // setup-claude recorded for it, it re-registers the hooks and allow rules
-// when they differ from what this version registers or the send gate is
-// not the current one. A recorded folder without a settings.json is
-// dropped from the record. The folder this command runs under
+// when they differ from what this version registers, the send gate is
+// not the current one or the settings.json is gone. A recorded folder
+// that no longer exists is dropped from the record. The folder this command runs under
 // (CLAUDE_CONFIG_DIR), when not recorded, joins the record when its
 // settings already register this profile with the program the hooks run
 // (claudecode.Registers); any other folder is only checked: setup-claude
@@ -286,12 +286,12 @@ func syncClaudeSettings(cfg *config.Config, exe string, out io.Writer) {
 	}
 	for _, dir := range dirs {
 		settings := filepath.Join(dir, "settings.json")
-		if _, err := os.Stat(settings); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 			if err := config.ForgetClaudeDir(cfg.DataDir, dir); err != nil {
 				fmt.Fprintf(out, "Could not drop %s from the recorded Claude config folders: %v\n", dir, err)
 				continue
 			}
-			fmt.Fprintf(out, "Claude config folder %s has no settings.json: dropped from the record.\n", dir)
+			fmt.Fprintf(out, "Claude config folder %s no longer exists: dropped from the record.\n", dir)
 			continue
 		}
 		drift, err := claudecode.Check(settings, hookExe, name)

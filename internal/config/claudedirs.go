@@ -20,8 +20,8 @@ type claudeDirs struct {
 
 // ClaudeDirsFile is <data dir>\claude-dirs.json: the Claude config folders
 // setup-claude registered the profile in. install and update re-register
-// the hooks there, and the daemon reads their settings before it runs a
-// tool only the current send gate reaches.
+// the hooks there, so the gate in each leaves the receipts the daemon
+// needs to run a tool only the current gate reaches.
 func ClaudeDirsFile(dataDir string) string { return filepath.Join(dataDir, "claude-dirs.json") }
 
 // LoadClaudeDirs reads the recorded Claude config folders. A missing file

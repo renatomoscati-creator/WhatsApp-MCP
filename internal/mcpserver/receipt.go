@@ -10,8 +10,9 @@ import (
 )
 
 // requireReceipt is the innermost middleware: a call of a tool that needs
-// a gate receipt (hooks.NeedsReceipt) runs only by consuming one the
-// PreToolUse gate left for this very call. Without one the gate did not
+// a gate receipt (hooks.NeedsReceipt) runs only by consuming the one the
+// PreToolUse gate left for this very call: same tool_use_id, which Claude
+// Code sends in _meta, same tool, same arguments. Without one the gate did not
 // check the call, because the Claude config folder it comes from runs an
 // older gate or none: the call fails closed.
 func (s *Server) requireReceipt(next mcp.MethodHandler) mcp.MethodHandler {
@@ -20,7 +21,8 @@ func (s *Server) requireReceipt(next mcp.MethodHandler) mcp.MethodHandler {
 		if method != "tools/call" || !ok || c.Params == nil || !hooks.NeedsReceipt(c.Params.Name) {
 			return next(ctx, method, req)
 		}
-		found, err := hooks.ConsumeReceipt(s.DataDir, c.Params.Name, c.Params.Arguments, s.now())
+		id, _ := c.Params.Meta[hooks.ToolUseIDMeta].(string)
+		found, err := hooks.ConsumeReceipt(s.DataDir, id, c.Params.Name, c.Params.Arguments, s.now())
 		if err != nil {
 			s.logger().Warn("read the gate receipts", "tool", c.Params.Name, "err", err)
 		}

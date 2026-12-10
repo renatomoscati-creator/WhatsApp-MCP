@@ -21,7 +21,7 @@ Go daemon that links to WhatsApp as a device (whatsmeow), stores everything in S
 - Automate group creation or member adds: adding strangers gets accounts banned, so the gate never lets a group tool run with nobody present.
 - Let the send gate answer allow for anything but an approved task's send or a revoke, or accept an approval from a scheduled run.
 - List a tool in `hooks.ReadTools` unless it only reads: the gate passes those and checks every other tool.
-- Run an acting tool outside `whatsapp_send_*` and `whatsapp_request_history` without consuming a gate receipt for that exact call: old settings never run the gate on it, and the daemon cannot tell which Claude config folder a call comes from. The gate leaves a receipt only when it does not deny.
+- Run an acting tool outside `whatsapp_send_*` and `whatsapp_request_history` without consuming the gate receipt for that exact call (its tool_use_id, which Claude Code sends in `_meta` as `claudecode/toolUseId`, tool and arguments): old settings never run the gate on it, and the daemon cannot tell which Claude config folder a call comes from. The gate leaves a receipt only when it does not deny.
 - Key autosend rules on c_N or p_N ids: reingest reuses them.
 - Ack a message before it is archived in `raw_events`.
 - Send `BuildFatalAppStateExceptionNotification`: it logs out every linked device.

@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -96,80 +97,101 @@ func newReceiptEnv(t *testing.T) *receiptEnv {
 	return e
 }
 
-// call runs the tool and reports whether it ran, failing on any answer but
-// the tool's own or the refusal.
-func (e *receiptEnv) call(t *testing.T, name string, args map[string]any) bool {
+// call runs the tool as the call id (its tool_use_id in _meta, none when
+// "") and reports whether it ran, failing on any answer but the tool's own
+// or the refusal.
+func (e *receiptEnv) call(t *testing.T, name, id string, args map[string]any) bool {
 	t.Helper()
-	text, isErr := call(t, e.cs, name, args)
-	switch {
-	case !isErr && text == "done":
-		return true
-	case isErr && text == name+" refused: the WhatsApp send gate did not check this call. Tell the user to run `whatsapp-mcp update` and "+
-		"`whatsapp-mcp setup-claude --profile dev` in this Claude config folder, then restart Claude Code.":
-		return false
+	ran, err := e.try(name, id, args)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("%s: %v %q", name, isErr, text)
-	return false
+	return ran
 }
 
-// leave writes the receipt the gate leaves for a call whose arguments
+func (e *receiptEnv) try(name, id string, args map[string]any) (bool, error) {
+	p := &mcp.CallToolParams{Name: name, Arguments: args}
+	if id != "" {
+		p.Meta = mcp.Meta{hooks.ToolUseIDMeta: id}
+	}
+	res, err := e.cs.CallTool(context.Background(), p)
+	if err != nil {
+		return false, err
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	switch {
+	case !res.IsError && text == "done":
+		return true, nil
+	case res.IsError && text == name+" refused: the WhatsApp send gate did not check this call. Tell the user to run `whatsapp-mcp update` and "+
+		"`whatsapp-mcp setup-claude --profile dev` in this Claude config folder, then restart Claude Code.":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s: %v %q", name, res.IsError, text)
+}
+
+// leave writes the receipt the gate leaves for the call id whose arguments
 // Claude Code spells as raw.
-func (e *receiptEnv) leave(t *testing.T, name, raw string, at time.Time) {
+func (e *receiptEnv) leave(t *testing.T, id, name, raw string, at time.Time) {
 	t.Helper()
-	if err := hooks.WriteReceipt(e.s.DataDir, name, []byte(raw), at); err != nil {
+	if err := hooks.WriteReceipt(e.s.DataDir, id, name, []byte(raw), at); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// A tool only the current gate reaches runs by consuming a receipt for the
-// very same call, written within hooks.ReceiptTTL; tools every gate
-// reaches run without one.
+// A tool only the current gate reaches runs by consuming the receipt for
+// the very same call (tool_use_id, tool, arguments), written within
+// hooks.ReceiptTTL; tools every gate reaches run without one.
 func TestActingToolsNeedAReceipt(t *testing.T) {
 	e := newReceiptEnv(t)
+	const fake = "whatsapp_group_fake"
 	args := map[string]any{"name": "Cena", "participants": []string{"p_1", "p_2"}, "limit": 3}
 	// Claude Code's spelling: other key order, spacing, number form, escapes.
 	raw := "{ \"participants\": [\"p_1\", \"p_2\"], \"limit\": 3.0, \"name\": \"\\u0043ena\" }"
-	if e.call(t, "whatsapp_group_fake", args) {
+	if e.call(t, fake, "toolu_1", args) || e.call(t, fake, "", args) {
 		t.Fatal("ran without a receipt")
 	}
-	if !e.call(t, "whatsapp_send_fake", args) {
+	if !e.call(t, "whatsapp_send_fake", "", args) {
 		t.Fatal("a tool every gate reaches was refused")
 	}
-	e.leave(t, "whatsapp_group_fake", raw, e.now)
-	if e.call(t, "whatsapp_group_fake", map[string]any{"name": "Cena", "participants": []string{"p_1"}, "limit": 3}) {
+	e.leave(t, "toolu_1", fake, raw, e.now)
+	if e.call(t, fake, "toolu_1", map[string]any{"name": "Cena", "participants": []string{"p_1"}, "limit": 3}) {
 		t.Fatal("ran with the receipt of other arguments")
 	}
-	if e.call(t, "whatsapp_send_fake", args); !e.call(t, "whatsapp_group_fake", args) {
+	// The user denied toolu_1: Claude Code never sends it. Another call
+	// with the same arguments, or one with no id, cannot use its receipt.
+	if e.call(t, fake, "toolu_2", args) || e.call(t, fake, "", args) {
+		t.Fatal("ran with the receipt of another call")
+	}
+	if !e.call(t, fake, "toolu_1", args) {
 		t.Fatal("refused with a matching receipt")
 	}
-	if e.call(t, "whatsapp_group_fake", args) {
+	if e.call(t, fake, "toolu_1", args) {
 		t.Fatal("one receipt ran two calls")
 	}
-	e.leave(t, "whatsapp_group_fake", raw, e.now.Add(-hooks.ReceiptTTL-time.Second))
-	if e.call(t, "whatsapp_group_fake", args) {
+	e.leave(t, "toolu_3", fake, raw, e.now.Add(-hooks.ReceiptTTL-time.Second))
+	if e.call(t, fake, "toolu_3", args) {
 		t.Fatal("ran with an expired receipt")
 	}
-	e.leave(t, "whatsapp_group_fake", raw, e.now.Add(-hooks.ReceiptTTL+time.Minute))
-	if !e.call(t, "whatsapp_group_fake", args) {
+	e.leave(t, "toolu_4", fake, raw, e.now.Add(-hooks.ReceiptTTL+time.Minute))
+	if !e.call(t, fake, "toolu_4", args) {
 		t.Fatal("refused a receipt a person took 14 minutes to confirm")
 	}
 
-	// Two identical calls at once, with a receipt each, both run; a third
-	// does not.
-	e.leave(t, "whatsapp_group_fake", raw, e.now)
-	e.leave(t, "whatsapp_group_fake", raw, e.now)
+	// Two calls with the same arguments at once, each with its receipt,
+	// both run; a replay of either does not.
+	e.leave(t, "toolu_5", fake, raw, e.now)
+	e.leave(t, "toolu_6", fake, raw, e.now)
 	var wg sync.WaitGroup
-	results := make(chan bool, 3)
-	for range 3 {
+	results := make(chan bool, 4)
+	for _, id := range []string{"toolu_5", "toolu_6", "toolu_5", "toolu_6"} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := e.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "whatsapp_group_fake", Arguments: args})
+			ran, err := e.try(fake, id, args)
 			if err != nil {
 				t.Error(err)
-				return
 			}
-			results <- !res.IsError
+			results <- ran
 		}()
 	}
 	wg.Wait()
@@ -181,20 +203,21 @@ func TestActingToolsNeedAReceipt(t *testing.T) {
 		}
 	}
 	if ran != 2 {
-		t.Fatalf("%d of three identical calls ran on two receipts", ran)
+		t.Fatalf("%d of four calls ran on two receipts", ran)
 	}
-	if e.ran["whatsapp_group_fake"] != 4 || e.ran["whatsapp_send_fake"] != 2 {
+	if e.ran[fake] != 4 || e.ran["whatsapp_send_fake"] != 1 {
 		t.Fatalf("runs: %v", e.ran)
 	}
 }
 
 // The receipt the real hook leaves, from the JSON Claude Code sends it,
-// runs the call the MCP client then makes.
+// runs the call the MCP client then makes with the same tool_use_id in
+// _meta, as Claude Code sends it (claudecode/toolUseId).
 func TestHookReceiptRunsTheCall(t *testing.T) {
 	e := newReceiptEnv(t)
 	root := filepath.Dir(e.s.DataDir)
 	in, _ := json.Marshal(map[string]any{"session_id": "s1", "hook_event_name": "PreToolUse", "permission_mode": "default",
-		"tool_name": "mcp__whatsapp-dev__whatsapp_group_fake", "tool_input": json.RawMessage(`{"limit": 2e0, "name": "Cena \u00e8"}`)})
+		"tool_use_id": "toolu_0111vz65okW8ucNM7iLcdqcr", "tool_name": "mcp__whatsapp-dev__whatsapp_group_fake", "tool_input": json.RawMessage(`{"limit": 2e0, "name": "Cena \u00e8"}`)})
 	var out strings.Builder
 	if err := hooks.PreTool(strings.NewReader(string(in)), &out, hooks.PreToolEnv{Dir: filepath.Join(root, "hooks"), Now: e.now, AppDir: root}); err != nil {
 		t.Fatal(err)
@@ -202,7 +225,10 @@ func TestHookReceiptRunsTheCall(t *testing.T) {
 	if !strings.Contains(out.String(), `"permissionDecision":"ask"`) {
 		t.Fatalf("hook: %s", out.String())
 	}
-	if !e.call(t, "whatsapp_group_fake", map[string]any{"name": "Cena è", "limit": 2}) {
+	if e.call(t, "whatsapp_group_fake", "toolu_other", map[string]any{"name": "Cena è", "limit": 2}) {
+		t.Fatal("the hook's receipt ran another call")
+	}
+	if !e.call(t, "whatsapp_group_fake", "toolu_0111vz65okW8ucNM7iLcdqcr", map[string]any{"name": "Cena è", "limit": 2}) {
 		t.Fatal("the hook's receipt did not run the call")
 	}
 }

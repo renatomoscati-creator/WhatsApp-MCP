@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,7 +14,7 @@ import (
 func TestReceiptKeyCanonical(t *testing.T) {
 	key := func(tool, args string) string {
 		t.Helper()
-		k, err := ReceiptKey(tool, []byte(args))
+		k, err := ReceiptKey("toolu_1", tool, []byte(args))
 		if err != nil {
 			t.Fatalf("%s: %v", args, err)
 		}
@@ -43,20 +44,27 @@ func TestReceiptKeyCanonical(t *testing.T) {
 	if key("whatsapp_group_update", base) == key("whatsapp_group_create", base) {
 		t.Error("two tools share a key")
 	}
-	if _, err := ReceiptKey("whatsapp_group_create", []byte(`{"name":`)); err == nil {
+	if _, err := ReceiptKey("toolu_1", "whatsapp_group_create", []byte(`{"name":`)); err == nil {
 		t.Error("broken JSON accepted")
+	}
+	if _, err := ReceiptKey("", "whatsapp_group_create", []byte(base)); err == nil {
+		t.Error("a call without a tool_use_id has a key")
+	}
+	other, _ := ReceiptKey("toolu_2", "whatsapp_group_create", []byte(base))
+	if other == key("whatsapp_group_create", base) {
+		t.Error("two calls share a key")
 	}
 }
 
-// A receipt is consumed once, only by the same call, only within its TTL;
-// expired ones are deleted.
+// A receipt is consumed once, only by the same call (tool_use_id, tool and
+// arguments), only within its TTL; expired ones are deleted.
 func TestReceiptConsume(t *testing.T) {
 	data := t.TempDir()
 	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 	args := []byte(`{"name":"Cena","participants":["p_1"]}`)
 	consume := func(args []byte, at time.Time) bool {
 		t.Helper()
-		ok, err := ConsumeReceipt(data, "whatsapp_group_create", args, at)
+		ok, err := ConsumeReceipt(data, "toolu_1", "whatsapp_group_create", args, at)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -65,11 +73,18 @@ func TestReceiptConsume(t *testing.T) {
 	if consume(args, now) {
 		t.Fatal("consumed with no receipt folder")
 	}
-	if err := WriteReceipt(data, "whatsapp_group_create", args, now); err != nil {
+	if err := WriteReceipt(data, "toolu_1", "whatsapp_group_create", args, now); err != nil {
 		t.Fatal(err)
 	}
 	if consume([]byte(`{"name":"Cena","participants":["p_2"]}`), now) {
 		t.Fatal("consumed for other arguments")
+	}
+	// A call the user denied is never sent: another call with the same
+	// arguments has another tool_use_id, and a call without one has none.
+	for _, id := range []string{"toolu_2", ""} {
+		if ok, _ := ConsumeReceipt(data, id, "whatsapp_group_create", args, now); ok {
+			t.Fatalf("consumed by the call %q", id)
+		}
 	}
 	if !consume(args, now.Add(ReceiptTTL-time.Second)) {
 		t.Fatal("valid receipt not consumed")
@@ -77,9 +92,9 @@ func TestReceiptConsume(t *testing.T) {
 	if consume(args, now) {
 		t.Fatal("receipt consumed twice")
 	}
-	// Two identical calls leave two receipts.
+	// The hook running twice on one call leaves two receipts.
 	for range 2 {
-		if err := WriteReceipt(data, "whatsapp_group_create", args, now); err != nil {
+		if err := WriteReceipt(data, "toolu_1", "whatsapp_group_create", args, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -87,10 +102,10 @@ func TestReceiptConsume(t *testing.T) {
 		t.Fatal("two receipts did not run exactly two calls")
 	}
 	// Expired and future receipts are refused and deleted.
-	if err := WriteReceipt(data, "whatsapp_group_create", args, now); err != nil {
+	if err := WriteReceipt(data, "toolu_1", "whatsapp_group_create", args, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteReceipt(data, "whatsapp_group_update", args, now.Add(10*time.Minute)); err != nil {
+	if err := WriteReceipt(data, "toolu_1", "whatsapp_group_update", args, now.Add(10*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if consume(args, now.Add(ReceiptTTL+time.Second)) {
@@ -104,25 +119,26 @@ func TestReceiptConsume(t *testing.T) {
 	}
 }
 
-// Parallel identical calls each consume their own receipt, never one twice.
+// Parallel calls with the same arguments each consume their own receipt,
+// never one twice, never another call's.
 func TestReceiptParallel(t *testing.T) {
 	data := t.TempDir()
 	now := time.Now()
 	args := []byte(`{"chat":"c_2","action":"add","people":["p_1"]}`)
 	const n = 8
-	for range n {
-		if err := WriteReceipt(data, "whatsapp_group_members", args, now); err != nil {
+	for i := range n {
+		if err := WriteReceipt(data, fmt.Sprint("toolu_", i), "whatsapp_group_members", args, now); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	got := 0
-	for range 2 * n {
+	for i := range 2 * n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, err := ConsumeReceipt(data, "whatsapp_group_members", args, now)
+			ok, err := ConsumeReceipt(data, fmt.Sprint("toolu_", i%n), "whatsapp_group_members", args, now)
 			if err != nil {
 				t.Error(err)
 			}
@@ -153,8 +169,12 @@ func TestGateLeavesReceipts(t *testing.T) {
 		t.Fatalf("attended: %s, %d receipts", kind, count())
 	}
 	in := []byte(`{"name":"Cena","participants":["p_1"]}`)
-	if ok, _ := ConsumeReceipt(prod, "whatsapp_group_create", in, a.now.Add(time.Minute)); !ok {
+	if ok, _ := ConsumeReceipt(prod, "toolu_01", "whatsapp_group_create", in, a.now.Add(time.Minute)); !ok {
 		t.Fatal("the daemon's side does not find the hook's receipt")
+	}
+	// A call without a tool_use_id asks but leaves none: nothing could match it.
+	if kind, _ := a.callRaw(a.env(false), []byte(`{"session_id":"s1","tool_name":"mcp__whatsapp__whatsapp_group_create","tool_input":{"name":"Cena"}}`)); kind != ask || count() != 0 {
+		t.Fatalf("no tool_use_id: %s, %d receipts", kind, count())
 	}
 	if kind, _ := a.call(a.env(true), "sched-1", "mcp__whatsapp__whatsapp_group_create", args); kind != deny || count() != 0 {
 		t.Fatalf("unattended: %s, %d receipts", kind, count())

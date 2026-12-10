@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -216,16 +217,25 @@ func newSendEnvWith(t *testing.T, configure func(*sendEnv)) *sendEnv {
 	return e
 }
 
+// toolUseSeq numbers the tool_use_ids gateReceipts gives calls.
+var toolUseSeq atomic.Int64
+
 // gateReceipts makes the client stand in for Claude Code running the
-// current send gate with a person present: before every call that needs a
-// receipt it leaves one, as the gate does when it asks.
+// current send gate with a person present: every call that needs a
+// receipt gets a tool_use_id in _meta and the receipt the gate leaves for
+// it when it asks.
 func gateReceipts(t *testing.T, s *Server) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if p, ok := req.GetParams().(*mcp.CallToolParams); ok && method == "tools/call" && hooks.NeedsReceipt(p.Name) {
+				id := fmt.Sprintf("toolu_test%d", toolUseSeq.Add(1))
+				if p.Meta == nil {
+					p.Meta = mcp.Meta{}
+				}
+				p.Meta[hooks.ToolUseIDMeta] = id
 				args, err := json.Marshal(p.Arguments)
 				if err == nil {
-					err = hooks.WriteReceipt(s.DataDir, p.Name, args, s.now())
+					err = hooks.WriteReceipt(s.DataDir, id, p.Name, args, s.now())
 				}
 				if err != nil {
 					t.Error(err)

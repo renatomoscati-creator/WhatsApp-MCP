@@ -22,7 +22,14 @@ import (
 // from, and settings an install has not rewritten run the gate only on the
 // tools the first release's matcher reaches: for any other acting tool the
 // gate leaves a receipt in the profile's data folder when it does not deny,
-// and the daemon runs the call only by consuming one.
+// and the daemon runs the call only by consuming one. A receipt names the
+// call's tool_use_id, which Claude Code gives the hook and sends the server
+// in _meta (ToolUseIDMeta): a call the user then denies is never sent, and
+// no other call carries its id, so its receipt runs nothing.
+
+// ToolUseIDMeta is the _meta key under which Claude Code sends a tool
+// call's tool_use_id to the MCP server.
+const ToolUseIDMeta = "claudecode/toolUseId"
 
 // ReceiptTTL is how long a receipt stays valid: long enough for a person
 // to answer Claude Code's permission prompt.
@@ -43,12 +50,16 @@ func NeedsReceipt(tool string) bool {
 // ReceiptDir is <data dir>/gate-receipts.
 func ReceiptDir(dataDir string) string { return filepath.Join(dataDir, "gate-receipts") }
 
-// ReceiptKey identifies a call: a hash of the tool's name and its
-// arguments in canonical JSON, so the hook, which reads them from Claude
-// Code, and the daemon, which reads them from the MCP request, agree
-// whatever the spacing, key order, number spelling or string escapes.
-// Missing or null arguments are an empty object.
-func ReceiptKey(tool string, args []byte) (string, error) {
+// ReceiptKey identifies a call: a hash of its tool_use_id, the tool's name
+// and its arguments in canonical JSON, so the hook, which reads them from
+// Claude Code, and the daemon, which reads them from the MCP request,
+// agree whatever the spacing, key order, number spelling or string
+// escapes. Missing or null arguments are an empty object. A call without a
+// tool_use_id has no key.
+func ReceiptKey(toolUseID, tool string, args []byte) (string, error) {
+	if toolUseID == "" {
+		return "", errors.New("the call has no tool_use_id")
+	}
 	var v any
 	if s := strings.TrimSpace(string(args)); s != "" && s != "null" {
 		if err := json.Unmarshal(args, &v); err != nil {
@@ -62,7 +73,7 @@ func ReceiptKey(tool string, args []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append(append([]byte(tool), 0), canon...))
+	sum := sha256.Sum256(append(append(append(append([]byte(toolUseID), 0), tool...), 0), canon...))
 	return hex.EncodeToString(sum[:]), nil
 }
 
@@ -73,10 +84,11 @@ var consumeMu sync.Mutex
 // two identical calls leave two receipts.
 var receiptName = regexp.MustCompile(`^([0-9a-f]{64})\.(\d{1,20})\.[0-9a-f]{16}$`)
 
-// WriteReceipt leaves a receipt for a call of tool with args, made at now,
-// in the data folder dataDir. The file is created whole or not at all.
-func WriteReceipt(dataDir, tool string, args []byte, now time.Time) error {
-	key, err := ReceiptKey(tool, args)
+// WriteReceipt leaves a receipt for the call toolUseID of tool with args,
+// made at now, in the data folder dataDir. The file is created whole or
+// not at all.
+func WriteReceipt(dataDir, toolUseID, tool string, args []byte, now time.Time) error {
+	key, err := ReceiptKey(toolUseID, tool, args)
 	if err != nil {
 		return err
 	}
@@ -96,17 +108,20 @@ func WriteReceipt(dataDir, tool string, args []byte, now time.Time) error {
 	return f.Close()
 }
 
-// ConsumeReceipt takes one valid receipt for a call of tool with args from
-// the data folder dataDir and reports whether there was one. A receipt is
+// ConsumeReceipt takes one valid receipt for the call toolUseID of tool
+// with args from the data folder dataDir and reports whether there was one. A receipt is
 // valid from a minute before now (clock skew) to ReceiptTTL after it was
 // written; expired ones are deleted on the way. Only the profile's daemon,
 // one process, consumes receipts: consumeMu makes each list-and-delete
 // whole, so two calls never take the same receipt. The file system cannot:
 // on Windows two concurrent deletes or renames of one file both succeed.
-func ConsumeReceipt(dataDir, tool string, args []byte, now time.Time) (bool, error) {
+func ConsumeReceipt(dataDir, toolUseID, tool string, args []byte, now time.Time) (bool, error) {
+	if toolUseID == "" {
+		return false, nil
+	}
 	consumeMu.Lock()
 	defer consumeMu.Unlock()
-	key, err := ReceiptKey(tool, args)
+	key, err := ReceiptKey(toolUseID, tool, args)
 	if err != nil {
 		return false, err
 	}

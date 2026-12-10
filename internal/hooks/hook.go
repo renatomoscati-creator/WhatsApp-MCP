@@ -53,8 +53,8 @@ const PreToolMatcher = `mcp__[A-Za-z0-9_-]*[Ww][Hh][Aa][Tt][Ss][Aa][Pp][Pp][A-Za
 // FirstPreToolMatcher is the matcher the first release registered: the send
 // tools and the history request only. A settings file setup-claude has not
 // rewritten since still carries it, so an acting tool outside its range
-// runs ungated there; the daemon refuses such a tool until every settings
-// file it was registered in carries PreToolMatcher.
+// runs ungated there: the daemon runs such a tool only on a gate receipt
+// for the call (NeedsReceipt).
 const FirstPreToolMatcher = `mcp__[A-Za-z0-9_-]*[Ww][Hh][Aa][Tt][Ss][Aa][Pp][Pp][A-Za-z0-9_-]*__(whatsapp_send_.*|whatsapp_request_history|send_message|send_file|send_audio_message)`
 
 // ReadTools are the tools that only read: the gate lets them through, and
@@ -117,6 +117,7 @@ type toolInput struct {
 	TranscriptPath string          `json:"transcript_path"`
 	ToolName       string          `json:"tool_name"`
 	ToolInput      json.RawMessage `json:"tool_input"`
+	ToolUseID      string          `json:"tool_use_id"`
 	PermissionMode string          `json:"permission_mode"`
 }
 
@@ -318,8 +319,8 @@ func PreTool(stdin io.Reader, stdout io.Writer, env PreToolEnv) error {
 
 // leaveReceipt writes the call's receipt into the data folder of the
 // profile its server maps to (ProfileOf), when the call needs one and that
-// profile exists. A receipt that cannot be written is no receipt: the
-// daemon then refuses the call.
+// profile exists. A receipt that cannot be written, or a call without a
+// tool_use_id, leaves no receipt: the daemon then refuses the call.
 func leaveReceipt(in toolInput, env PreToolEnv) {
 	server, tool, _ := gatedTool(in.ToolName)
 	if env.AppDir == "" || !NeedsReceipt(tool) {
@@ -329,7 +330,7 @@ func leaveReceipt(in toolInput, env PreToolEnv) {
 	if fi, err := os.Stat(dataDir); err != nil || !fi.IsDir() {
 		return
 	}
-	_ = WriteReceipt(dataDir, tool, in.ToolInput, env.Now)
+	_ = WriteReceipt(dataDir, in.ToolUseID, tool, in.ToolInput, env.Now)
 }
 
 // toolArgs are the arguments the gate reads from any gated tool.

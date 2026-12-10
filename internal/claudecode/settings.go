@@ -19,12 +19,6 @@ import (
 	"github.com/vukappa4/whatsapp-mcp/internal/hooks"
 )
 
-// ReadTools are the tools that never send: they are allowed without a prompt.
-var ReadTools = []string{
-	"whatsapp_status", "whatsapp_list_chats", "whatsapp_read_chat",
-	"whatsapp_search_people", "whatsapp_search_messages", "whatsapp_get_media",
-}
-
 // PromptTimeout is the timeout, in seconds, of the UserPromptSubmit hook.
 const PromptTimeout = 10
 
@@ -47,10 +41,11 @@ func ConfigDir() (string, error) {
 	return filepath.Join(home, ".claude"), nil
 }
 
-// allowRules are the permission rules allowing server's read tools.
+// allowRules are the permission rules allowing server's read tools
+// (hooks.ReadTools).
 func allowRules(server string) []string {
-	out := make([]string, len(ReadTools))
-	for i, t := range ReadTools {
+	out := make([]string, len(hooks.ReadTools))
+	for i, t := range hooks.ReadTools {
 		out[i] = "mcp__" + server + "__" + t
 	}
 	return out

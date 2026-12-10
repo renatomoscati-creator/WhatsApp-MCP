@@ -463,6 +463,8 @@ func TestAutosendOnlyTextMessages(t *testing.T) {
 		{sendFile, map[string]any{"to": "c_1", "path": `C:\x\fattura.pdf`}, "this send to c_1"},
 		{history, map[string]any{"chat": "c_1"}, "this history request for c_1"},
 		{"mcp__whatsapp__send_message", map[string]any{"recipient": "393331234567", "message": "x"}, "this send to 393331234567"},
+		{"mcp__whatsapp__whatsapp_group_create", map[string]any{"name": "Cena", "members": []string{"c_1"}}, "this whatsapp_group_create call"},
+		{"mcp__whatsapp__list_messages", map[string]any{}, "this list_messages call"},
 	}
 	env := a.env(true)
 	env.Resolver = noResolver{t}
@@ -470,6 +472,12 @@ func TestAutosendOnlyTextMessages(t *testing.T) {
 		kind, r := a.call(env, "sched-1", c.tool, c.args)
 		if kind != deny || !strings.Contains(r, "is not approved for "+c.what+" "+only) {
 			t.Errorf("%s: %s %q", c.tool, kind, r)
+		}
+	}
+	// Read tools pass with nobody present.
+	for _, tool := range ReadTools {
+		if kind, r := a.call(env, "sched-1", "mcp__whatsapp__"+tool, map[string]any{"chat": "c_1"}); kind != silent {
+			t.Errorf("%s: %s %q", tool, kind, r)
 		}
 	}
 	if kind, r := a.callRaw(env, []byte(`{"session_id":"sched-1","tool_name":"`+send+`",`)); kind != deny ||

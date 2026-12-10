@@ -142,7 +142,7 @@ func uninstallCmd(args []string) error {
 	_ = os.Remove(dir) // only when empty
 	fmt.Printf("Data kept in %s.\n", cfg.DataDir)
 	fmt.Printf("If Claude Code still lists this daemon, run `whatsapp-mcp setup-claude --remove --profile %s` from any copy of the binary:\n"+
-		"until then its send-gate hooks, which run %s, block every WhatsApp send.\n", cfg.Profile, dst)
+		"until then its send-gate hooks, which run %s, block every WhatsApp tool.\n", cfg.Profile, dst)
 	return nil
 }
 

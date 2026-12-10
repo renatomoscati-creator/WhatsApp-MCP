@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -42,19 +43,34 @@ const FlagTTL = 2 * time.Hour
 // 3 s under its registered timeout.
 const PreToolBudget = 4 * time.Second
 
-// PreToolMatcher is the PreToolUse matcher registered for the gate: the send
-// tools and the history request of every MCP server whose name contains
-// "whatsapp" in any case. Matchers are case-sensitive regular expressions,
-// so the name is spelled letter by letter in both cases.
-const PreToolMatcher = `mcp__[A-Za-z0-9_-]*[Ww][Hh][Aa][Tt][Ss][Aa][Pp][Pp][A-Za-z0-9_-]*__(whatsapp_send_.*|whatsapp_request_history|send_message|send_file|send_audio_message)`
+// PreToolMatcher is the PreToolUse matcher registered for the gate: every
+// tool of every MCP server whose name contains "whatsapp" in any case. The
+// hook itself decides which of them it gates (gatedTool), so a new tool is
+// gated without a new matcher. Matchers are case-sensitive regular
+// expressions, so the name is spelled letter by letter in both cases.
+const PreToolMatcher = `mcp__[A-Za-z0-9_-]*[Ww][Hh][Aa][Tt][Ss][Aa][Pp][Pp][A-Za-z0-9_-]*__.*`
 
-// legacyTools are the send tools of the old Python server, gated too.
+// FirstPreToolMatcher is the matcher the first release registered: the send
+// tools and the history request only. A settings file setup-claude has not
+// rewritten since still carries it, so an acting tool outside its range
+// runs ungated there; the daemon refuses such a tool until every settings
+// file it was registered in carries PreToolMatcher.
+const FirstPreToolMatcher = `mcp__[A-Za-z0-9_-]*[Ww][Hh][Aa][Tt][Ss][Aa][Pp][Pp][A-Za-z0-9_-]*__(whatsapp_send_.*|whatsapp_request_history|send_message|send_file|send_audio_message)`
+
+// ReadTools are the tools that only read: the gate lets them through, and
+// setup-claude allows them without a prompt. Every other tool of a server
+// named like whatsapp is gated, an unknown one included.
+var ReadTools = []string{
+	"whatsapp_status", "whatsapp_list_chats", "whatsapp_read_chat",
+	"whatsapp_search_people", "whatsapp_search_messages", "whatsapp_get_media",
+}
+
+// legacyTools are the send tools of the old Python server.
 var legacyTools = map[string]bool{"send_message": true, "send_file": true, "send_audio_message": true}
 
 // gatedTool splits an MCP tool name (mcp__<server>__<tool>) and reports
-// whether it sends: any server whose name contains "whatsapp" (prod, dev or
-// the legacy bridge), tools whatsapp_send_*, whatsapp_request_history and
-// the legacy send tools.
+// whether the gate checks it: every tool of a server whose name contains
+// "whatsapp" (prod, dev or the legacy bridge) that is not one of ReadTools.
 func gatedTool(name string) (server, tool string, gated bool) {
 	rest, ok := strings.CutPrefix(name, "mcp__")
 	i := strings.LastIndex(rest, "__")
@@ -62,7 +78,22 @@ func gatedTool(name string) (server, tool string, gated bool) {
 		return "", "", false
 	}
 	server, tool = rest[:i], rest[i+2:]
-	return server, tool, strings.HasPrefix(tool, "whatsapp_send_") || tool == "whatsapp_request_history" || legacyTools[tool]
+	return server, tool, !slices.Contains(ReadTools, tool)
+}
+
+// Gates reports whether the gate checks the MCP tool name
+// (mcp__<server>__<tool>) rather than letting it pass.
+func Gates(name string) bool {
+	_, _, gated := gatedTool(name)
+	return gated
+}
+
+// recipientTool reports whether the gate checks the tool's recipient
+// against the user's prompt: the send tools and the history request. The
+// gate asks for any other gated tool in a session with a person, and
+// denies it in a scheduled run with nobody present.
+func recipientTool(tool string) bool {
+	return strings.HasPrefix(tool, "whatsapp_send_") || tool == "whatsapp_request_history" || legacyTools[tool]
 }
 
 // DefaultDir is <AppDir>/hooks, shared by every profile.
@@ -252,10 +283,11 @@ type PreToolEnv struct {
 	ClaudeDir    string        // the Claude config folder (CLAUDE_CONFIG_DIR, else ~/.claude): its settings.json gives a task without a mode its mode
 }
 
-// PreTool handles PreToolUse for the gated tools. In a session with a
-// person, it stays silent (Claude Code's normal permission flow decides)
-// only when the user's last prompt asked to send, named the recipient and,
-// for a file, mentioned it; otherwise it prints an "ask" decision naming
+// PreTool handles PreToolUse. A read tool passes with no output. For a
+// gated tool in a session with a person, it stays silent (Claude Code's
+// normal permission flow decides) only for a send or history request whose
+// recipient the user's last prompt named while asking to send, and
+// mentioned the file when the call names one; otherwise it prints an "ask" decision naming
 // what to confirm. Input it cannot read, a missing or stale flag, a
 // recipient it cannot resolve and a check that overruns PreToolBudget all
 // ask: the gate fails closed. In a Desktop scheduled run with nobody
@@ -295,6 +327,18 @@ func askReason(in toolInput, inputErr error, env PreToolEnv) (reason, what strin
 	var args toolArgs
 	_ = json.Unmarshal(in.ToolInput, &args)
 	server, tool, _ := gatedTool(in.ToolName)
+	const lead = "WhatsApp: "
+	path := firstNonEmpty(args.Path, args.MediaPath)
+	if tool != "" && !recipientTool(tool) {
+		what = "this " + displayN(tool, 80) + " call"
+		if path != "" {
+			what += " with the file " + display(filepath.Base(path))
+		}
+		if inputErr != nil {
+			return lead + "the hook could not read this call. Confirm " + what + ".", what
+		}
+		return lead + displayN(tool, 80) + " is not a read tool: it can act on your account. Confirm " + what + ".", what
+	}
 	target := args.To
 	if target == "" {
 		target = args.Recipient
@@ -306,7 +350,6 @@ func askReason(in toolInput, inputErr error, env PreToolEnv) (reason, what strin
 	if tool == "whatsapp_request_history" {
 		what = "this history request for " + display(target)
 	}
-	const lead = "WhatsApp: "
 	if inputErr != nil || in.SessionID == "" || env.Dir == "" {
 		return lead + "the hook could not read this call. Confirm " + what + ".", what
 	}
@@ -329,7 +372,8 @@ func askReason(in toolInput, inputErr error, env PreToolEnv) (reason, what strin
 		return lead + "your last message does not name " + display(r.Label) +
 			" (nicknames are not known to the check). Confirm " + what + ".", what
 	}
-	if path := firstNonEmpty(args.Path, args.MediaPath); tool == "whatsapp_send_file" || tool == "send_file" || tool == "send_audio_message" {
+	// Any call that names a file, not only the file tools, sends that file.
+	if path != "" || tool == "whatsapp_send_file" || tool == "send_file" || tool == "send_audio_message" {
 		if !FileNamedIn(path, prompt) {
 			return lead + "your last message does not mention a file. Confirm sending " + display(filepath.Base(path)) +
 				" in " + what + ".", what

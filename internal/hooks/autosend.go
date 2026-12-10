@@ -146,6 +146,9 @@ func callWhat(in toolInput, tool, label string) string {
 	var args toolArgs
 	_ = json.Unmarshal(in.ToolInput, &args)
 	target := firstNonEmpty(label, args.To, args.Recipient)
+	if tool != "" && !recipientTool(tool) {
+		return "this " + displayN(tool, 80) + " call"
+	}
 	if tool == "whatsapp_request_history" {
 		return "this history request for " + display(firstNonEmpty(label, args.Chat))
 	}

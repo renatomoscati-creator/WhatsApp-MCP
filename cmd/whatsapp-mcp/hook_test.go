@@ -120,6 +120,17 @@ func TestHookSubcommandsEndToEnd(t *testing.T) {
 	if out, _ := run("pre-tool", pre); !strings.Contains(out, `"ask"`) {
 		t.Fatalf("pre-tool after a prompt without intent: %q", out)
 	}
+	// A read tool passes with no output; any other tool asks.
+	read := map[string]any{"session_id": "sess-1", "hook_event_name": "PreToolUse", "tool_name": "mcp__whatsapp__whatsapp_read_chat",
+		"tool_input": map[string]any{"chat": "c_1"}, "tool_use_id": "toolu_2", "cwd": dir, "permission_mode": "default"}
+	if out, code := run("pre-tool", read); out != "" || code != 0 {
+		t.Fatalf("pre-tool on a read tool printed %q exit %d", out, code)
+	}
+	acting := map[string]any{"session_id": "sess-1", "hook_event_name": "PreToolUse", "tool_name": "mcp__whatsapp__whatsapp_group_create",
+		"tool_input": map[string]any{"name": "Cena"}, "tool_use_id": "toolu_3", "cwd": dir, "permission_mode": "default"}
+	if out, _ := run("pre-tool", acting); !strings.Contains(reason(out), "Confirm this whatsapp_group_create call.") {
+		t.Fatalf("pre-tool on an acting tool: %q", out)
+	}
 	// A misregistered gate blocks instead of passing.
 	if _, code := run("pre-toll", pre); code != 2 {
 		t.Fatalf("unknown hook exit %d, want 2", code)

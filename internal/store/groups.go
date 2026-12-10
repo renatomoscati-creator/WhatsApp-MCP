@@ -74,8 +74,8 @@ func GroupsWithMembers(ctx context.Context, e Execer) ([]int64, error) {
 	return out, rows.Err()
 }
 
-// GroupDelta is a live change to a group's members, with JIDs as the group
-// lists them.
+// GroupDelta is a live change to a group's members, with JIDs as WhatsApp
+// reports them: a member's phone JID or LID, whichever the list holds.
 type GroupDelta struct {
 	At                           int64 // unix seconds
 	Join, Leave, Promote, Demote []string
@@ -97,12 +97,13 @@ func ApplyGroupDelta(ctx context.Context, e Execer, chatID int64, d GroupDelta, 
 		return ForgetGroupMembers(ctx, e, chatID)
 	}
 	for _, j := range d.Join {
-		if _, err := e.ExecContext(ctx, `INSERT INTO group_members(chat_id, jid) VALUES (?, ?) ON CONFLICT DO NOTHING`, chatID, j); err != nil {
+		if _, err := e.ExecContext(ctx, `INSERT INTO group_members(chat_id, jid) SELECT ?1, ?2
+			WHERE NOT EXISTS (SELECT 1 FROM group_members WHERE chat_id = ?1 AND `+sameMember+`)`, chatID, j); err != nil {
 			return err
 		}
 	}
 	for _, j := range d.Leave {
-		if _, err := e.ExecContext(ctx, `DELETE FROM group_members WHERE chat_id = ? AND jid = ?`, chatID, j); err != nil {
+		if _, err := e.ExecContext(ctx, `DELETE FROM group_members WHERE chat_id = ?1 AND `+sameMember, chatID, j); err != nil {
 			return err
 		}
 	}
@@ -111,14 +112,31 @@ func ApplyGroupDelta(ctx context.Context, e Execer, chatID int64, d GroupDelta, 
 		admin bool
 	}{{d.Promote, true}, {d.Demote, false}} {
 		for _, j := range x.jids {
-			if _, err := e.ExecContext(ctx, `INSERT INTO group_members(chat_id, jid, admin) VALUES (?, ?, ?)
-				ON CONFLICT(chat_id, jid) DO UPDATE SET admin = excluded.admin`, chatID, j, x.admin); err != nil {
+			res, err := e.ExecContext(ctx, `UPDATE group_members SET admin = ?3 WHERE chat_id = ?1 AND `+sameMember, chatID, j, x.admin)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				continue
+			}
+			if _, err := e.ExecContext(ctx, `INSERT INTO group_members(chat_id, jid, admin) VALUES (?, ?, ?)`, chatID, j, x.admin); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
 }
+
+// sameMember matches a stored member row (group_members) to the JID ?2 a
+// change names: the JID the row is listed under, the phone JID listed with
+// its LID, or another JID of the same person, as when the list holds a
+// member's LID and the change their phone JID, or the reverse.
+const sameMember = `(jid = ?2 OR phone_jid = ?2 OR (SELECT person_id FROM jids WHERE jid = ?2) IN
+	(SELECT person_id FROM jids WHERE jid IN (group_members.jid, group_members.phone_jid)))`
 
 // GroupDetailsOf reads a group's description and member list.
 func GroupDetailsOf(ctx context.Context, e Execer, chatID int64) (GroupDetails, error) {

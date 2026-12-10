@@ -89,6 +89,7 @@ type Client struct {
 	groups      groupAPI   // group and newsletter metadata; set with the whatsmeow client
 	history     historyAPI // history blob downloads; set with the whatsmeow client
 	msgr        messenger  // sends and uploads; set with the whatsmeow client (guarded by mu)
+	admin       groupAdmin // the group tools' calls; set with the whatsmeow client (guarded by mu)
 	// syncIdentities applies the session's identities (SyncSessionIdentities).
 	syncIdentities func(context.Context) error
 
@@ -246,6 +247,7 @@ func (c *Client) newWA() {
 	c.mu.Lock()
 	c.reconnect = cli.ResetConnection
 	c.msgr = cli
+	c.admin = cli
 	c.mu.Unlock()
 }
 

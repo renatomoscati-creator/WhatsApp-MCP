@@ -2,10 +2,12 @@ package wa
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -101,5 +103,56 @@ func TestGroupMembersFromRefreshAndChanges(t *testing.T) {
 	}
 	if n := one[int](t, in, `SELECT COUNT(*) FROM group_members`); n != 0 {
 		t.Fatalf("%d members after reingest", n)
+	}
+}
+
+// fakeAdmin answers every group call; it never talks to WhatsApp.
+type fakeAdmin struct{ calls int }
+
+func (f *fakeAdmin) CreateGroup(context.Context, whatsmeow.ReqCreateGroup) (*types.GroupInfo, error) {
+	f.calls++
+	return &types.GroupInfo{}, nil
+}
+func (f *fakeAdmin) GetGroupInfo(context.Context, types.JID) (*types.GroupInfo, error) {
+	f.calls++
+	return &types.GroupInfo{}, nil
+}
+func (f *fakeAdmin) SetGroupTopic(context.Context, types.JID, string, string, string) error {
+	f.calls++
+	return nil
+}
+func (f *fakeAdmin) SetGroupPhoto(context.Context, types.JID, []byte) (string, error) {
+	f.calls++
+	return "1", nil
+}
+
+// Group calls go out only while paired, logged in and connected, like sends.
+func TestGroupCallsNeedConnection(t *testing.T) {
+	c, _ := newTestClient(t, t.TempDir())
+	ctx := context.Background()
+	admin := &fakeAdmin{}
+	c.mu.Lock()
+	c.admin = admin
+	c.mu.Unlock()
+	try := func() error {
+		_, err := c.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: "Cena"})
+		return err
+	}
+	if err := try(); !errors.Is(err, ErrNotSendable) {
+		t.Fatalf("unpaired: %v", err)
+	}
+	c.mu.Lock()
+	c.st.AccountPN = myPN
+	c.msgr = fakeMessenger{connected: false}
+	c.mu.Unlock()
+	if err := try(); !errors.Is(err, ErrNotSendable) {
+		t.Fatalf("disconnected: %v", err)
+	}
+	c.mu.Lock()
+	c.msgr = fakeMessenger{connected: true}
+	c.mu.Unlock()
+	c.setState(StateConnected, "")
+	if err := try(); err != nil || admin.calls != 1 {
+		t.Fatalf("connected: %v, %d calls", err, admin.calls)
 	}
 }

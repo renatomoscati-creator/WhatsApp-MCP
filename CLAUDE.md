@@ -18,6 +18,7 @@ Go daemon that links to WhatsApp as a device (whatsmeow), stores everything in S
 - Copy or share a `session.db`: it owns the account, and two clients on one session corrupt its encryption.
 - Re-enable the legacy task `WhatsApp MCP Bridge`.
 - Automate bulk or unsolicited sends: WhatsApp bans for them. The only automated sends are whatsapp_send_message calls from a Desktop scheduled task the user approved with whatsapp_send_autosend_allow, to the chats approved with it, while the task's prompt, schedule and folder are unchanged and the mode its runs use (its own, else `permissions.defaultMode` from the Claude Code settings) is default, acceptEdits, plan or auto.
+- Automate group creation or member adds: adding strangers gets accounts banned, so the gate never lets a group tool run with nobody present.
 - Let the send gate answer allow for anything but an approved task's send or a revoke, or accept an approval from a scheduled run.
 - List a tool in `hooks.ReadTools` unless it only reads: the gate passes those and checks every other tool. Settings an install has not rewritten gate only `whatsapp_send_*` and `whatsapp_request_history`, so the daemon refuses any other acting tool until every settings file `setup-claude` recorded carries the current gate and the hook program it runs gates a tool it does not know.
 - Key autosend rules on c_N or p_N ids: reingest reuses them.

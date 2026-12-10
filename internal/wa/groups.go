@@ -9,11 +9,12 @@ import (
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 )
 
-// GroupMembersOf lists a group's members as WhatsApp lists them.
+// GroupMembersOf lists a group's members as WhatsApp lists them. A
+// participant with an error is one a creation could not add.
 func GroupMembersOf(info *types.GroupInfo) []store.GroupMember {
 	out := make([]store.GroupMember, 0, len(info.Participants))
 	for _, p := range info.Participants {
-		if p.JID.IsEmpty() {
+		if p.JID.IsEmpty() || p.Error != 0 {
 			continue
 		}
 		m := store.GroupMember{JID: p.JID.ToNonAD().String(), Admin: p.IsAdmin}

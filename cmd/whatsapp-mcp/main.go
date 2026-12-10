@@ -348,7 +348,7 @@ func runCmd(args []string) error {
 
 	reason := "signal"
 	srv := &mcpserver.Server{DB: db, WA: client, Media: mgr, Profile: string(cfg.Profile), DataDir: cfg.DataDir, Version: version, Log: log,
-		Stop: func() { reason = "stop command"; cancel() }, Sender: client, Ingest: client.Ingestor(), DesktopRoots: desktop.Roots(), Updates: updates}
+		Stop: func() { reason = "stop command"; cancel() }, Sender: client, Ingest: client.Ingestor(), Groups: client, DesktopRoots: desktop.Roots(), Updates: updates}
 	if dir, err := hooks.DefaultDir(); err == nil {
 		srv.HooksDir = dir
 	}

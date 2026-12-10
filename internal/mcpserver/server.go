@@ -53,6 +53,9 @@ type Server struct {
 	// Both nil: the send tools explain that sending needs the running daemon.
 	Sender Sender
 	Ingest *wa.Ingestor
+	// Groups creates and changes groups through the linked device; nil: the
+	// group tools explain that they need the running daemon.
+	Groups GroupAdmin
 	// Files decides which local files whatsapp_send_file may read; nil means
 	// outgoing.LoadPolicy(DataDir).
 	Files *outgoing.Policy
@@ -71,8 +74,8 @@ type Server struct {
 	// nil: hooks.ProbeGate.
 	ProbeGate func(exe string) error
 
-	sendMu   sync.Mutex  // one send at a time: idempotency keys stay exact
-	closing  atomic.Bool // the daemon is stopping: new sends are refused (Drain)
+	sendMu    sync.Mutex  // one send at a time: idempotency keys stay exact
+	closing   atomic.Bool // the daemon is stopping: new sends are refused (Drain)
 	gapCache  gapCache
 	gateCache gateCache // refuseUngated's last look at the Claude Code settings
 }
@@ -131,6 +134,8 @@ func (s *Server) recoverPanics(next mcp.MethodHandler) mcp.MethodHandler {
 				msg += " The message may have been sent. Retry only with the same idempotency_key; without one, ask the user before sending again."
 			case toolRequestHistory:
 				msg += " The request may have reached the phone: wait a few minutes and read the chat before asking again."
+			case toolGroupCreate:
+				msg += " The group may exist: check whatsapp_list_chats before creating it again."
 			}
 			res, err = &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: msg}}}, nil
 		}()

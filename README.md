@@ -9,6 +9,7 @@ Ask Claude things like "what did Marco say about Friday?", "summarize the family
 - **Reads everything you see in the app**: chats, groups and their members, people, replies, edits, reactions, photos, documents, and voice notes as text (transcribed on your computer).
 - **Searches** messages, people and chats across your whole history, including the history the phone sends when you link it.
 - **Sends messages and files only when you ask.** A Claude Code hook checks every send against your own last message: it passes silently only when you asked to send to that person, otherwise Claude Code asks you to confirm. Text Claude reads in a message cannot authorize a send by itself. The one exception: a Claude Desktop scheduled task you approve sends text messages to the chats you approved for it ([Scheduled follow-ups](#scheduled-follow-ups)).
+- **Creates groups only when you ask**, with people you know: saved contacts or people you have chatted with, at most 20 at a time. Claude Code asks you to confirm each one, and a scheduled run with nobody present can never do it. At most one group every 10 minutes and three a day. People whose privacy settings refuse the add, or whom you never chatted with, are listed so you can send them the group's invite link.
 - **Always says how fresh the data is**: every answer starts with the connection state, so stale data is never shown as current.
 
 ## Scheduled follow-ups
@@ -60,7 +61,7 @@ You do not have to remember it: the daemon checks for a newer release once a day
 - Your messages stay on your computer, in `%LOCALAPPDATA%\WhatsAppMCP` on Windows and `~/Library/Application Support/WhatsAppMCP` on macOS. There is no server and no telemetry. What Claude reads goes to Anthropic like the rest of your Claude conversation.
 - Besides WhatsApp, the daemon contacts only GitHub's API, once a day, to read the latest release's version. The request carries only the program's version, and GitHub sees your IP address as with any web request. To turn it off, put `{"update_check": false}` in `config.json` in the profile's data folder (`prod` or `dev` in the folder above); the daemon reads it within 10 minutes.
 - The MCP endpoint listens only on `127.0.0.1` and needs a random token that only your user can read.
-- `whatsapp_send_file` sends only from your usual folders (Desktop, Documents, Downloads, Pictures, Videos or Movies, Music, OneDrive, iCloud Drive) and refuses keys, credentials and databases even there.
+- `whatsapp_send_file` and a group photo read only from your usual folders (Desktop, Documents, Downloads, Pictures, Videos or Movies, Music, OneDrive, iCloud Drive) and refuse keys, credentials and databases even there.
 
 ## Limits
 

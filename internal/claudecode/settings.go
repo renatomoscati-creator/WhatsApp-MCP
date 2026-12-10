@@ -237,6 +237,56 @@ func Check(file, exe, server string) ([]string, error) {
 	return drift, nil
 }
 
+// GateProblem says why the settings file at file does not run the current
+// send gate on every tool PreToolMatcher reaches: no file, no whatsapp-mcp
+// PreToolUse hook running "hook pre-tool" with "onFailure": "block" under
+// PreToolMatcher (an earlier matcher reaches fewer tools). "" when it does.
+// It only reads.
+func GateProblem(file string) string {
+	b, err := os.ReadFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return file + " does not exist"
+	}
+	if err != nil {
+		return "cannot read " + file + ": " + err.Error()
+	}
+	root, err := parseObject(b)
+	if err != nil {
+		return file + " is not valid JSON"
+	}
+	hs, _ := root.vals["hooks"].(*object)
+	var groups []any
+	if hs != nil {
+		groups, _ = hs.vals["PreToolUse"].([]any)
+	}
+	registered := false
+	for _, g := range groups {
+		group, _ := g.(*object)
+		if group == nil {
+			continue
+		}
+		inner, _ := group.vals["hooks"].([]any)
+		for _, h := range inner {
+			o, _ := h.(*object)
+			if o == nil || !isOurHook(o) {
+				continue
+			}
+			args, _ := o.vals["args"].([]any)
+			if len(args) != 2 || args[0] != "hook" || args[1] != "pre-tool" {
+				continue
+			}
+			registered = true
+			if group.vals["matcher"] == hooks.PreToolMatcher && o.vals["onFailure"] == "block" {
+				return ""
+			}
+		}
+	}
+	if !registered {
+		return file + " registers no send gate"
+	}
+	return file + " registers an older send gate"
+}
+
 // sameJSON reports whether two values encode to the same JSON, whatever
 // the key order.
 func sameJSON(a, b any) bool {

@@ -1,0 +1,78 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/vukappa4/whatsapp-mcp/internal/claudecode"
+	"github.com/vukappa4/whatsapp-mcp/internal/config"
+	"github.com/vukappa4/whatsapp-mcp/internal/hooks"
+)
+
+// install re-registers the hooks in every recorded Claude config folder
+// whose settings carry an older gate, drops a recorded folder without
+// settings, leaves a current one as it is and only warns about the
+// folder it runs under when that one is not recorded.
+func TestSyncClaudeSettings(t *testing.T) {
+	dir := t.TempDir()
+	tempAppDir(t, dir)
+	cfg, err := config.New(config.ProfileDev, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "bin-dev", exeName)
+	name := mcpServerName(cfg.Profile)
+	stale, current, gone, unrecorded := filepath.Join(dir, "stale"), filepath.Join(dir, "current"), filepath.Join(dir, "gone"), filepath.Join(dir, "unrecorded")
+	register := func(d string, matcher string) string {
+		t.Helper()
+		file := filepath.Join(d, "settings.json")
+		if err := claudecode.Register(file, exe, name); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(file)
+		if err := os.WriteFile(file, []byte(strings.Replace(string(b), hooks.PreToolMatcher, matcher, 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	staleFile := register(stale, hooks.FirstPreToolMatcher)
+	currentFile := register(current, hooks.PreToolMatcher)
+	unrecordedFile := register(unrecorded, hooks.FirstPreToolMatcher)
+	for _, d := range []string{stale, current, gone} {
+		if err := config.RecordClaudeDir(cfg.DataDir, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", unrecorded)
+	currentBefore, _ := os.ReadFile(currentFile)
+	var out bytes.Buffer
+	syncClaudeSettings(cfg, exe, &out)
+	if why := claudecode.GateProblem(staleFile); why != "" {
+		t.Errorf("stale settings not updated: %s\n%s", why, out.String())
+	}
+	if after, _ := os.ReadFile(currentFile); string(after) != string(currentBefore) {
+		t.Error("current settings rewritten")
+	}
+	if why := claudecode.GateProblem(unrecordedFile); why == "" {
+		t.Error("settings of a folder not recorded rewritten")
+	}
+	dirs, err := config.LoadClaudeDirs(cfg.DataDir)
+	if err != nil || len(dirs) != 2 || !config.SameDir(dirs[0], stale) || !config.SameDir(dirs[1], current) {
+		t.Errorf("record after sync: %v %v", dirs, err)
+	}
+	for _, want := range []string{
+		"Claude Code settings " + staleFile + " updated to this version",
+		"Claude config folder " + gone + " has no settings.json: dropped from the record.",
+		"Claude Code settings in " + unrecorded + " are older than this version: run `whatsapp-mcp setup-claude --profile dev`",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), current) {
+		t.Errorf("output names the current folder:\n%s", out.String())
+	}
+}

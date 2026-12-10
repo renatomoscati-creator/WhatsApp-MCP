@@ -436,3 +436,46 @@ func TestGateTimeout(t *testing.T) {
 		t.Error("missing file read")
 	}
 }
+
+// GateProblem accepts only a file whose gate runs under the current matcher
+// and blocks on failure.
+func TestGateProblem(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	if why := GateProblem(file); !strings.Contains(why, "does not exist") {
+		t.Fatalf("missing file: %q", why)
+	}
+	if err := os.WriteFile(file, []byte(`{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if why := GateProblem(file); !strings.Contains(why, "registers no send gate") {
+		t.Fatalf("no gate: %q", why)
+	}
+	if err := Register(file, exe, "whatsapp"); err != nil {
+		t.Fatal(err)
+	}
+	if why := GateProblem(file); why != "" {
+		t.Fatalf("fresh registration: %q", why)
+	}
+	b, _ := os.ReadFile(file)
+	for name, edit := range map[string][2]string{
+		"first matcher": {hooks.PreToolMatcher, hooks.FirstPreToolMatcher},
+		"fails open":    {`"onFailure": "block"`, `"onFailure": "ignore"`},
+	} {
+		older := strings.Replace(string(b), edit[0], edit[1], 1)
+		if older == string(b) {
+			t.Fatalf("%s: test edit did not apply: %s", name, b)
+		}
+		if err := os.WriteFile(file, []byte(older), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if why := GateProblem(file); !strings.Contains(why, "registers an older send gate") {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+	if err := os.WriteFile(file, []byte(`{"hooks": `), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if why := GateProblem(file); !strings.Contains(why, "not valid JSON") {
+		t.Fatalf("invalid JSON: %q", why)
+	}
+}

@@ -106,7 +106,6 @@ type recipient struct {
 	groupName  string
 	checkPhone string   // digits to verify with IsOnWhatsApp before sending; "" when known
 	first      bool     // no stored message with this person in any chat
-	exchanged  bool     // the DM holds a message: this account and the person have written
 	jids       []string // every JID stored for the person
 }
 
@@ -239,7 +238,6 @@ func (s *Server) dmRecipient(ctx context.Context, p *store.PersonRef, d store.De
 		r.chatID = act.DM.Chat.ID
 	}
 	r.first = (act.DM == nil || act.DM.Messages == 0) && act.GroupsTotal == 0
-	r.exchanged = act.DM != nil && act.DM.Messages > 0
 	for _, j := range act.JIDs {
 		r.jids = append(r.jids, j.JID)
 	}

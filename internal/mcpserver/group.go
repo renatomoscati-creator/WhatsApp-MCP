@@ -68,7 +68,7 @@ func (s *Server) addGroupTools(srv *mcp.Server) {
 	addTool(srv, &mcp.Tool{
 		Name: toolGroupCreate,
 		Description: fmt.Sprintf("Create a WhatsApp group, only when the user asks, with up to %d people they know: saved contacts or "+
-			"people they have chatted with. Returns the new c_N and who was added; offer whatsapp_group_invite's link to anyone "+
+			"people they have written to. Returns the new c_N and who was added; offer whatsapp_group_invite's link to anyone "+
 			"refused. At most 1 group every 10 minutes and %d a day.", maxGroupPeople, groupCreatesPerDay),
 		InputSchema: schemaFor[groupCreateIn](nil),
 		Annotations: groupAnnotations("Create a WhatsApp group", false),
@@ -84,7 +84,7 @@ func (s *Server) addGroupTools(srv *mcp.Server) {
 
 	addTool(srv, &mcp.Tool{
 		Name: toolGroupMembers,
-		Description: fmt.Sprintf("Manage a group's members, only when the user asks: add up to %d people they know (saved or chatted with), "+
+		Description: fmt.Sprintf("Manage a group's members, only when the user asks: add up to %d people they know (saved or written to), "+
 			"remove, promote or demote members, list, approve or reject requests to join, or leave. "+
 			"Every action but leave needs admin; add does not when the group lets every member add.", maxGroupPeople),
 		InputSchema: schemaFor[groupMembersIn](map[string][]any{"action": memberActionNames()}),
@@ -119,7 +119,7 @@ type refusal struct{ who, why string }
 
 // notKnown is why a person who is neither saved nor someone the user wrote
 // with is not added: adding strangers raises WhatsApp's ban risk.
-const notKnown = "not added: neither saved in the address book nor someone you have chatted with; send them the invite link (whatsapp_group_invite) if the user wants them in"
+const notKnown = "not added: neither saved in the address book nor someone you have written to; send them the invite link (whatsapp_group_invite) if the user wants them in"
 
 // who renders a resolved person for a group result.
 func (w wrapper) who(r *recipient) string {
@@ -167,14 +167,20 @@ func (s *Server) resolvePeople(ctx context.Context, args []string, me string) ([
 }
 
 // resolveMembers resolves the people a group tool adds (see resolvePeople).
-// A person neither saved nor someone the user wrote with is refused alone.
+// A person neither saved nor someone this account sent a message to in
+// their DM is refused alone: a stranger who only wrote in is not known.
 func (s *Server) resolveMembers(ctx context.Context, w wrapper, args []string) (ok []*recipient, refused []refusal, msg string, err error) {
 	rs, msg, err := s.resolvePeople(ctx, args, "leave yourself out")
 	if err != nil || msg != "" {
 		return nil, nil, msg, err
 	}
 	for _, r := range rs {
-		known := r.exchanged
+		known := false
+		if r.chatID != 0 {
+			if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = ? AND from_me = 1)`, r.chatID).Scan(&known); err != nil {
+				return nil, nil, "", err
+			}
+		}
 		if !known && r.person != nil {
 			c, found, err := store.PersonCandidateByID(ctx, s.DB, r.person.ID)
 			if err != nil {
@@ -259,9 +265,25 @@ func peopleLines(w wrapper, rs []*recipient, ps []types.GroupParticipant, refuse
 // rateLimited reports a WhatsApp answer that the account sends too much.
 func rateLimited(err error) bool { return errors.Is(err, whatsmeow.ErrIQRateOverLimit) }
 
-// timedOut reports a call WhatsApp did not answer in time: it may have acted.
-func timedOut(err error) bool {
-	return errors.Is(err, whatsmeow.ErrIQTimedOut) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+// mayHaveActed reports a failed call WhatsApp may still have carried out.
+// Only two failures are definite: one raised before anything was sent
+// (wa.ErrNotSendable) and an error WhatsApp answered with (an IQError with
+// a code). A timeout, a disconnection or an answer that cannot be parsed
+// can come after the request reached WhatsApp.
+func mayHaveActed(err error) bool {
+	if err == nil || errors.Is(err, wa.ErrNotSendable) {
+		return false
+	}
+	var iq *whatsmeow.IQError
+	return !errors.As(err, &iq) || iq.Code == 0
+}
+
+// followUpFailed words a description or photo a new group did not get.
+func followUpFailed(what string, err error) string {
+	if mayHaveActed(err) {
+		return fmt.Sprintf("The %s was not confirmed (%v): check with whatsapp_read_chat before setting it with whatsapp_group_update.\n", what, err)
+	}
+	return fmt.Sprintf("The %s was not set (%v): set it with whatsapp_group_update.\n", what, err)
 }
 
 const rateLimitText = "WhatsApp is rate-limiting this account: stop and try again in an hour at the earliest"
@@ -484,6 +506,9 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		case rateLimited(err):
 			stopped = true
 			fmt.Fprintf(&b, "- %s: not changed: %s\n", st.what, rateLimitText)
+		case mayHaveActed(err):
+			stopped = true
+			fmt.Fprintf(&b, "- %s: not confirmed (%v): it may have changed; check with whatsapp_read_chat before trying again\n", st.what, err)
 		default:
 			fmt.Fprintf(&b, "- %s: not changed: %v\n", st.what, err)
 		}
@@ -710,9 +735,9 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	} else {
 		ans, err = s.Groups.UpdateGroupParticipants(ctx, g.jid, jids, act.change)
 	}
-	if timedOut(err) {
+	if mayHaveActed(err) {
 		s.refreshGroup(ctx, g)
-		return errResult("WhatsApp did not answer in time: the change may have happened. Check %s with whatsapp_read_chat before trying again.", g.label)
+		return errResult("WhatsApp did not confirm the change (%v): it may have happened. Check %s with whatsapp_read_chat before trying again.", err, g.label)
 	}
 	if msg := groupCallProblem(err, ""); msg != "" {
 		return errResult("%s: %s: %s", not, g.label, msg)
@@ -802,8 +827,8 @@ func (s *Server) refreshGroup(ctx context.Context, g *groupTarget) {
 // leaveGroup leaves g; the stored member list goes with it.
 func (s *Server) leaveGroup(ctx context.Context, g *groupTarget) (*mcp.CallToolResult, error) {
 	err := s.Groups.LeaveGroup(ctx, g.jid)
-	if timedOut(err) {
-		return errResult("WhatsApp did not answer in time: you may have left %s. Check with whatsapp_read_chat before trying again.", g.label)
+	if mayHaveActed(err) {
+		return errResult("WhatsApp did not confirm (%v): you may have left %s. Check with whatsapp_read_chat before trying again.", err, g.label)
 	}
 	if msg := groupCallProblem(err, ""); msg != "" {
 		return errResult("Not left: %s: %s", g.label, msg)
@@ -850,8 +875,8 @@ func (s *Server) groupInvite(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		return errResult("%s: you are not in %s (left or removed)", not, g.label)
 	case errors.Is(err, whatsmeow.ErrGroupNotFound):
 		return errResult("%s: %s no longer exists", not, g.label)
-	case reset && timedOut(err):
-		return errResult("WhatsApp did not answer in time: the link of %s may have been reset. Call again with action get to see the current one.", g.label)
+	case reset && mayHaveActed(err):
+		return errResult("WhatsApp did not confirm (%v): the link of %s may have been reset. Call again with action get to see the current one.", err, g.label)
 	case err != nil:
 		return errResult("%s: %s: %s", not, g.label, groupCallProblem(err, ""))
 	}
@@ -975,7 +1000,7 @@ func (s *Server) groupCreate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
 	label := "group " + w.wrap(name)
-	unconfirmed, _ := errResult("WhatsApp did not confirm the creation in time. The group may exist: check with whatsapp_list_chats before creating it again.")
+	unconfirmed, _ := errResult("WhatsApp did not confirm the creation. The group may exist: check with whatsapp_list_chats before creating it again.")
 	if err := s.idemSave(ctx, in.IdempotencyKey, fp, unconfirmed, &sendResult{Recipient: label, Unconfirmed: true}); err != nil {
 		return errResult("Not created: cannot record the idempotency key: %v", err)
 	}
@@ -984,7 +1009,7 @@ func (s *Server) groupCreate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		jids[i] = r.jid
 	}
 	info, err := s.Groups.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: name, Participants: jids})
-	if err != nil && timedOut(err) {
+	if mayHaveActed(err) {
 		s.logger().Warn("group creation not confirmed", "err", err)
 		if err := s.recordGroupCreate(ctx); err != nil {
 			s.logger().Error("record group creation", "err", err)
@@ -1022,7 +1047,7 @@ func (s *Server) groupCreate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 	// the result stays a success.
 	if in.Description != "" {
 		if err := s.Groups.SetGroupTopic(ctx, info.JID, info.TopicID, in.Description); err != nil {
-			fmt.Fprintf(&b, "The description was not set (%v): set it with whatsapp_group_update.\n", err)
+			b.WriteString(followUpFailed("description", err))
 		} else {
 			if _, err := s.DB.ExecContext(ctx, `UPDATE chats SET description = ? WHERE jid = ?`, in.Description, info.JID.String()); err != nil {
 				s.logger().Warn("store group description", "err", err)
@@ -1032,7 +1057,7 @@ func (s *Server) groupCreate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 	}
 	if photo != nil {
 		if err := s.Groups.SetGroupPhoto(ctx, info.JID, photo.Data); err != nil {
-			fmt.Fprintf(&b, "The photo was not set (%v): set it with whatsapp_group_update.\n", err)
+			b.WriteString(followUpFailed("photo", err))
 		} else {
 			fmt.Fprintf(&b, "Photo set from %s.\n", w.wrap(photo.FileName))
 		}

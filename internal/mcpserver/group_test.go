@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -102,6 +103,9 @@ func (f *fakeGroupAdmin) LeaveGroup(_ context.Context, jid types.JID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("leave")
+	if err := f.errs["leave"]; err != nil {
+		return err
+	}
 	delete(f.groups, jid)
 	return nil
 }
@@ -251,7 +255,18 @@ func newGroupEnv(t *testing.T) *groupEnv {
 		}
 		e.srv.ProbeGate = func(string) error { return nil }
 	})
+	// Both Marcos are people this account has written to.
+	g.wrote(t, "A2", true)
+	g.wrote(t, "B1", true)
 	return g
+}
+
+// wrote sets whether the message waID was sent by this account.
+func (g *groupEnv) wrote(t *testing.T, waID string, fromMe bool) {
+	t.Helper()
+	if _, err := g.db.ExecContext(context.Background(), `UPDATE messages SET from_me = ? WHERE wa_id = ?`, fromMe, waID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // saved stores a saved contact with no chat yet, on WhatsApp.
@@ -698,5 +713,86 @@ func TestGroupInvite(t *testing.T) {
 	}
 	if n := len(g.groups.callList()); n != 4 {
 		t.Fatalf("%d calls", n)
+	}
+}
+
+// Someone who only wrote in is no one the user knows: a stranger can
+// message first. Writing to them, or saving them, makes them known.
+func TestGroupCreateNeedsAMessageSent(t *testing.T) {
+	g := newGroupEnv(t)
+	g.wrote(t, "A2", false)
+	args := map[string]any{"name": "Cena", "participants": []string{"+39 333 111 1111"}}
+	text, isErr := call(t, g.cs, toolGroupCreate, args)
+	if !isErr || !strings.Contains(text, "Not created: nobody could be added.") || !strings.Contains(text, notKnown) {
+		t.Fatalf("incoming only:\n%s", text)
+	}
+	marco := g.id(t, "p_", `SELECT person_id FROM jids WHERE jid = '393331111111@s.whatsapp.net'`)
+	id, _ := strconv.ParseInt(strings.TrimPrefix(marco, "p_"), 10, 64)
+	if err := people.SetNames(context.Background(), g.db, id, people.Names{FullName: "Marco Rossi"}); err != nil {
+		t.Fatal(err)
+	}
+	if text, isErr := call(t, g.cs, toolGroupCreate, args); isErr || !strings.Contains(text, "1 of 1 added") {
+		t.Fatalf("saved:\n%s", text)
+	}
+}
+
+// A failure after the request may have reached WhatsApp (a disconnection,
+// an answer that cannot be parsed) is not a refusal: the creation counts,
+// the key never creates again, and the result says to check first.
+func TestGroupCallsUnconfirmed(t *testing.T) {
+	for _, cause := range []error{&whatsmeow.DisconnectedError{Action: "iq"}, &whatsmeow.ElementMissingError{Tag: "group", In: "response to create group query"}} {
+		g := newGroupEnv(t)
+		g.groups.createErr = fmt.Errorf("x: %w", cause)
+		args := map[string]any{"name": "Cena", "participants": []string{"+39 333 111 1111"}, "idempotency_key": "k"}
+		text, isErr := call(t, g.cs, toolGroupCreate, args)
+		if !isErr || !strings.Contains(text, "The group may exist: check with whatsapp_list_chats") {
+			t.Fatalf("%T:\n%s", cause, text)
+		}
+		g.groups.createErr = nil
+		if text, _ := call(t, g.cs, toolGroupCreate, args); !strings.Contains(text, "did not confirm that creation") {
+			t.Fatalf("%T, retry with the key:\n%s", cause, text)
+		}
+		plain := map[string]any{"name": "Pranzo", "participants": []string{"+39 333 111 1111"}}
+		if text, _ := call(t, g.cs, toolGroupCreate, plain); !strings.Contains(text, "at most one every 10 minutes") {
+			t.Fatalf("%T, quota not counted:\n%s", cause, text)
+		}
+		if n := len(g.groups.created); n != 1 {
+			t.Fatalf("%T: %d creations", cause, n)
+		}
+
+		g.groups.calcetto(true)
+		g.groups.errs = map[string]error{"remove": fmt.Errorf("x: %w", cause), "leave": fmt.Errorf("x: %w", cause)}
+		text, _ = call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "remove", "people": []string{"+39 333 111 1111"}})
+		if !strings.Contains(text, "WhatsApp did not confirm the change") || !strings.Contains(text, "it may have happened") {
+			t.Fatalf("%T, remove:\n%s", cause, text)
+		}
+		text, _ = call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "leave"})
+		if !strings.Contains(text, "you may have left group ") {
+			t.Fatalf("%T, leave:\n%s", cause, text)
+		}
+	}
+}
+
+// Only a failure raised before sending, or an answer WhatsApp gave with an
+// error code, is definite.
+func TestMayHaveActed(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{fmt.Errorf("x: %w", wa.ErrNotSendable), false},
+		{fmt.Errorf("x: %w", whatsmeow.ErrIQRateOverLimit), false},
+		{fmt.Errorf("x: %w", &whatsmeow.IQError{Code: 403, Text: "forbidden"}), false},
+		{&whatsmeow.IQError{RawNode: nil}, true},
+		{fmt.Errorf("x: %w", whatsmeow.ErrIQTimedOut), true},
+		{whatsmeow.ErrNotConnected, true},
+		{&whatsmeow.DisconnectedError{}, true},
+		{&whatsmeow.ElementMissingError{}, true},
+		{context.DeadlineExceeded, true},
+	} {
+		if got := mayHaveActed(c.err); got != c.want {
+			t.Errorf("mayHaveActed(%v) = %v", c.err, got)
+		}
 	}
 }

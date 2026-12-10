@@ -213,6 +213,7 @@ func TestToolsAreTextOnly(t *testing.T) {
 		toolAutosendAllow:  {"task": "follow-up", "chats": []string{chatA}},
 		toolAutosendRevoke: {"task": "follow-up"},
 		toolGroupCreate:    {"name": "Cena", "participants": []string{chatA}},
+		toolGroupUpdate:    {"chat": "Calcetto", "name": "Calcetto 2"},
 	}
 	for _, tl := range tools.Tools {
 		if tl.OutputSchema != nil {
@@ -250,7 +251,7 @@ func TestToolsEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	sends := map[string]bool{toolSendMessage: true, toolSendFile: true, toolRequestHistory: true, toolAutosendAllow: true, toolAutosendRevoke: true,
-		toolGroupCreate: true}
+		toolGroupCreate: true, toolGroupUpdate: true}
 	seen := 0
 	for _, tl := range tools.Tools {
 		if sends[tl.Name] {

@@ -125,6 +125,17 @@ func (f *fakeAdmin) SetGroupPhoto(context.Context, types.JID, []byte) (string, e
 	f.calls++
 	return "1", nil
 }
+func (f *fakeAdmin) SetGroupName(context.Context, types.JID, string) error   { f.calls++; return nil }
+func (f *fakeAdmin) SetGroupAnnounce(context.Context, types.JID, bool) error { f.calls++; return nil }
+func (f *fakeAdmin) SetGroupLocked(context.Context, types.JID, bool) error   { f.calls++; return nil }
+func (f *fakeAdmin) SetGroupJoinApprovalMode(context.Context, types.JID, bool) error {
+	f.calls++
+	return nil
+}
+func (f *fakeAdmin) SetGroupMemberAddMode(context.Context, types.JID, types.GroupMemberAddMode) error {
+	f.calls++
+	return nil
+}
 
 // Group calls go out only while paired, logged in and connected, like sends.
 func TestGroupCallsNeedConnection(t *testing.T) {

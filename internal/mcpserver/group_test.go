@@ -34,7 +34,57 @@ type fakeGroupAdmin struct {
 	topicErr  error
 	photos    [][]byte
 	n         int
+	errs      map[string]error // by call: "name", "announce", ...
 }
+
+// set records a settings call and applies it to the stored group.
+func (f *fakeGroupAdmin) set(call string, jid types.JID, apply func(*types.GroupInfo)) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record(call)
+	if err := f.errs[strings.Fields(call)[0]]; err != nil {
+		return err
+	}
+	if g := f.groups[jid]; g != nil {
+		apply(g)
+	}
+	return nil
+}
+
+func (f *fakeGroupAdmin) SetGroupName(_ context.Context, jid types.JID, name string) error {
+	return f.set("name "+name, jid, func(g *types.GroupInfo) { g.Name = name })
+}
+func (f *fakeGroupAdmin) SetGroupAnnounce(_ context.Context, jid types.JID, v bool) error {
+	return f.set(fmt.Sprint("announce ", v), jid, func(g *types.GroupInfo) { g.IsAnnounce = v })
+}
+func (f *fakeGroupAdmin) SetGroupLocked(_ context.Context, jid types.JID, v bool) error {
+	return f.set(fmt.Sprint("locked ", v), jid, func(g *types.GroupInfo) { g.IsLocked = v })
+}
+func (f *fakeGroupAdmin) SetGroupJoinApprovalMode(_ context.Context, jid types.JID, v bool) error {
+	return f.set(fmt.Sprint("approval ", v), jid, func(g *types.GroupInfo) { g.IsJoinApprovalRequired = v })
+}
+func (f *fakeGroupAdmin) SetGroupMemberAddMode(_ context.Context, jid types.JID, m types.GroupMemberAddMode) error {
+	return f.set("addmode "+string(m), jid, func(g *types.GroupInfo) { g.MemberAddMode = m })
+}
+
+// calcetto is the seeded group as WhatsApp lists it: me (admin when
+// admin), Marco by his number and Luca by his LID with his number.
+func (f *fakeGroupAdmin) calcetto(admin bool) types.JID {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	jid := types.NewJID("120363000000000009", types.GroupServer)
+	if f.groups == nil {
+		f.groups = map[types.JID]*types.GroupInfo{}
+	}
+	f.groups[jid] = &types.GroupInfo{JID: jid, GroupName: types.GroupName{Name: "Calcetto"}, Participants: []types.GroupParticipant{
+		{JID: meLID, LID: meLID, PhoneNumber: me, IsAdmin: admin},
+		{JID: types.NewJID("393331111111", types.DefaultUserServer), PhoneNumber: types.NewJID("393331111111", types.DefaultUserServer), IsAdmin: !admin},
+		{JID: lucaLID, LID: lucaLID, PhoneNumber: types.NewJID("393335555555", types.DefaultUserServer)},
+	}}
+	return jid
+}
+
+var lucaLID = types.NewJID("555555555555555", types.HiddenUserServer)
 
 func (f *fakeGroupAdmin) record(c string) {
 	f.calls = append(f.calls, c)
@@ -333,7 +383,7 @@ func TestGroupToolAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{toolGroupCreate: false}
+	want := map[string]bool{toolGroupCreate: false, toolGroupUpdate: false}
 	for _, tl := range tools.Tools {
 		destructive, ok := want[tl.Name]
 		if !ok {
@@ -350,5 +400,80 @@ func TestGroupToolAnnotations(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Errorf("not registered: %v", want)
+	}
+}
+
+// An admin changes name, description and settings in a fixed order, one
+// call each; the stored chat follows.
+func TestGroupUpdate(t *testing.T) {
+	g := newGroupEnv(t)
+	g.groups.calcetto(true)
+	text, isErr := call(t, g.cs, toolGroupUpdate, map[string]any{"chat": "Calcetto", "member_add_mode": "admins", "announce": true,
+		"description": "", "name": "Calcetto 2", "join_approval": false})
+	if isErr {
+		t.Fatal(text)
+	}
+	mustContain(t, text, "5 of 5 changes made:", "- name: set to ", "- description: removed", "- announce: on: only admins send messages",
+		"- join_approval: off: anyone with the link joins", "- member_add_mode: only admins add members")
+	want := "info 120363000000000009|name Calcetto 2|topic |announce true|approval false|addmode admin_add"
+	if calls := strings.Join(g.groups.callList(), "|"); calls != want {
+		t.Fatalf("calls:\n got %s\nwant %s", calls, want)
+	}
+	if got := g.one(t, `SELECT name || '|' || description || '|' || members_at FROM chats WHERE kind = 'group'`); !strings.HasPrefix(got, "Calcetto 2||") {
+		t.Fatalf("stored group = %q", got)
+	}
+}
+
+// Refusals come before any change: nothing to change, a chat that is not a
+// group, a group I am not in, settings or a locked group's info without
+// admin. A member who is not an admin renames an unlocked group.
+func TestGroupUpdateRefusals(t *testing.T) {
+	g := newGroupEnv(t)
+	jid := g.groups.calcetto(false)
+	marcoChat := g.id(t, "c_", `SELECT chat_id FROM messages WHERE wa_id = 'A2'`)
+	for _, c := range []struct {
+		args map[string]any
+		want string
+	}{
+		{map[string]any{"chat": "Calcetto"}, "nothing to change"},
+		{map[string]any{"chat": marcoChat, "name": "x"}, "is a dm chat, not a group"},
+		{map[string]any{"chat": "Calcetto", "announce": true}, "you are not an admin of group"},
+		{map[string]any{"chat": "Calcetto", "member_add_mode": "everyone"}, "member_add_mode"},
+	} {
+		if text, isErr := call(t, g.cs, toolGroupUpdate, c.args); !isErr || !strings.Contains(text, c.want) {
+			t.Fatalf("%v: %v\n%s", c.args, isErr, text)
+		}
+	}
+	if text, isErr := call(t, g.cs, toolGroupUpdate, map[string]any{"chat": "Calcetto", "name": "Calcetto 2"}); isErr {
+		t.Fatalf("member renames an unlocked group:\n%s", text)
+	}
+	g.groups.groups[jid].IsLocked = true
+	group := g.id(t, "c_", `SELECT id FROM chats WHERE kind = 'group'`)
+	if text, _ := call(t, g.cs, toolGroupUpdate, map[string]any{"chat": group, "name": "Calcetto 3"}); !strings.Contains(text, "only admins can change its name while it is locked") {
+		t.Fatalf("locked:\n%s", text)
+	}
+	for _, c := range g.groups.callList() {
+		if !strings.HasPrefix(c, "info ") && c != "name Calcetto 2" {
+			t.Fatalf("calls = %v", g.groups.callList())
+		}
+	}
+	delete(g.groups.groups, jid)
+	if text, _ := call(t, g.cs, toolGroupUpdate, map[string]any{"chat": group, "name": "x"}); !strings.Contains(text, "you are not in group") {
+		t.Fatalf("left:\n%s", text)
+	}
+}
+
+// A rate limit stops the changes after it; another failure only its own.
+func TestGroupUpdateStopsOnRateLimit(t *testing.T) {
+	g := newGroupEnv(t)
+	g.groups.calcetto(true)
+	g.groups.errs = map[string]error{"name": fmt.Errorf("x: %w", whatsmeow.ErrIQNotAcceptable), "announce": fmt.Errorf("x: %w", whatsmeow.ErrIQRateOverLimit)}
+	text, isErr := call(t, g.cs, toolGroupUpdate, map[string]any{"chat": "Calcetto", "name": "x", "description": "d", "announce": true, "locked": true})
+	if isErr {
+		t.Fatal(text)
+	}
+	mustContain(t, text, "1 of 4 changes made", "- name: not changed: x: ", "- description: set", "- announce: not changed: WhatsApp is rate-limiting", "- locked: not tried")
+	if calls := g.groups.callList(); len(calls) != 4 {
+		t.Fatalf("calls = %v", calls)
 	}
 }

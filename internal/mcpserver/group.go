@@ -29,9 +29,17 @@ type GroupAdmin interface {
 	// SetGroupTopic sets the description; previousID is the current one's id.
 	SetGroupTopic(ctx context.Context, jid types.JID, previousID, topic string) error
 	SetGroupPhoto(ctx context.Context, jid types.JID, jpeg []byte) error
+	SetGroupName(ctx context.Context, jid types.JID, name string) error
+	SetGroupAnnounce(ctx context.Context, jid types.JID, announce bool) error
+	SetGroupLocked(ctx context.Context, jid types.JID, locked bool) error
+	SetGroupJoinApprovalMode(ctx context.Context, jid types.JID, on bool) error
+	SetGroupMemberAddMode(ctx context.Context, jid types.JID, mode types.GroupMemberAddMode) error
 }
 
-const toolGroupCreate = "whatsapp_group_create"
+const (
+	toolGroupCreate = "whatsapp_group_create"
+	toolGroupUpdate = "whatsapp_group_update"
+)
 
 // Group limits, each in one place so it can change alone.
 const (
@@ -58,6 +66,14 @@ func (s *Server) addGroupTools(srv *mcp.Server) {
 		InputSchema: schemaFor[groupCreateIn](nil),
 		Annotations: groupAnnotations("Create a WhatsApp group", false),
 	}, s.groupCreate)
+
+	addTool(srv, &mcp.Tool{
+		Name: toolGroupUpdate,
+		Description: "Change a group's name, description, photo or settings, only when the user asks. Settings need admin; " +
+			"name, description and photo need admin only in a locked group.",
+		InputSchema: schemaFor[groupUpdateIn](map[string][]any{"member_add_mode": {"admins", "all"}}),
+		Annotations: groupAnnotations("Change a WhatsApp group", false),
+	}, s.groupUpdate)
 }
 
 // groupBlocked explains why no group change can be made now, starting with
@@ -223,6 +239,224 @@ func (s *Server) storeGroup(ctx context.Context, info *types.GroupInfo) (int64, 
 		return err
 	})
 	return id, err
+}
+
+// groupTarget is a group as WhatsApp lists it now, with my place in it.
+type groupTarget struct {
+	chat  *store.ChatRow
+	jid   types.JID
+	info  *types.GroupInfo
+	me    *types.GroupParticipant
+	label string // "group "Calcetto" (c_2)"
+}
+
+// groupFor resolves chat to a group and asks WhatsApp for its current info
+// and members, which it stores; msg starts with not ("Not changed") and
+// says why the group cannot be acted on (not a group, not a member).
+func (s *Server) groupFor(ctx context.Context, w wrapper, arg, not string) (*groupTarget, string, error) {
+	c, msg := s.resolveChat(ctx, arg)
+	if c == nil {
+		return nil, not + ": " + msg, nil
+	}
+	g := &groupTarget{chat: c, label: fmt.Sprintf("group %s (%s)", w.chatName(c), chatID(c.ID))}
+	if c.Kind != "group" {
+		return nil, fmt.Sprintf("%s: %s is a %s chat, not a group", not, chatID(c.ID), c.Kind), nil
+	}
+	var err error
+	if g.jid, err = types.ParseJID(c.JID); err != nil {
+		return nil, "", err
+	}
+	g.info, err = s.Groups.GetGroupInfo(ctx, g.jid)
+	switch {
+	case errors.Is(err, whatsmeow.ErrNotInGroup):
+		return nil, fmt.Sprintf("%s: you are not in %s (left or removed)", not, g.label), nil
+	case errors.Is(err, whatsmeow.ErrGroupNotFound):
+		return nil, fmt.Sprintf("%s: %s no longer exists", not, g.label), nil
+	case rateLimited(err):
+		return nil, fmt.Sprintf("%s: %s", not, rateLimitText), nil
+	case err != nil:
+		return nil, fmt.Sprintf("%s: cannot read %s from WhatsApp: %v", not, g.label, err), nil
+	}
+	if _, err := s.storeGroup(ctx, g.info); err != nil {
+		s.logger().Warn("store group info", "group", g.jid, "err", err)
+	}
+	mine := s.myJIDs()
+	for i, p := range g.info.Participants {
+		for _, j := range []types.JID{p.JID, p.PhoneNumber, p.LID} {
+			if !j.IsEmpty() && slices.Contains(mine, j.ToNonAD().String()) {
+				g.me = &g.info.Participants[i]
+			}
+		}
+	}
+	if g.me == nil {
+		return nil, fmt.Sprintf("%s: you are not in %s (left or removed)", not, g.label), nil
+	}
+	return g, "", nil
+}
+
+// notAdmin is the refusal of a change only admins can make.
+func (g *groupTarget) notAdmin(not, what string) string {
+	return fmt.Sprintf("%s: you are not an admin of %s; only admins can %s. Ask an admin, or ask to be made one.", not, g.label, what)
+}
+
+// ---- whatsapp_group_update ----
+
+type groupUpdateIn struct {
+	Chat          string  `json:"chat" jsonschema:"the group: c_N or its exact name"`
+	Name          string  `json:"name,omitempty" jsonschema:"new name, at most 100 characters"`
+	Description   *string `json:"description,omitempty" jsonschema:"new description; empty removes it"`
+	Path          string  `json:"path,omitempty" jsonschema:"new photo: absolute path of a JPEG or PNG in a folder whatsapp_send_file allows; cropped to a square"`
+	Announce      *bool   `json:"announce,omitempty" jsonschema:"true: only admins send messages"`
+	Locked        *bool   `json:"locked,omitempty" jsonschema:"true: only admins change name, description and photo"`
+	JoinApproval  *bool   `json:"join_approval,omitempty" jsonschema:"true: admins approve who joins by link"`
+	MemberAddMode string  `json:"member_add_mode,omitempty" jsonschema:"who adds members"`
+}
+
+// groupStep is one change of whatsapp_group_update.
+type groupStep struct {
+	what  string // "name", "announce"
+	done  string // what the result says once it is done
+	admin bool   // only admins may make it, whatever the lock
+	do    func(ctx context.Context) error
+}
+
+func onOff(b bool, on, off string) string {
+	if b {
+		return on
+	}
+	return off
+}
+
+func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in groupUpdateIn) (*mcp.CallToolResult, error) {
+	const not = "Not changed"
+	name := strings.TrimSpace(in.Name)
+	if n := utf8.RuneCountInString(name); n > maxGroupName {
+		return errResult("name is %d characters: at most %d", n, maxGroupName)
+	}
+	if in.Description != nil {
+		if n := utf8.RuneCountInString(*in.Description); n > maxGroupDescription {
+			return errResult("description is %d characters: at most %d", n, maxGroupDescription)
+		}
+	}
+	var mode types.GroupMemberAddMode
+	switch in.MemberAddMode {
+	case "":
+	case "admins":
+		mode = types.GroupMemberAddModeAdmin
+	case "all":
+		mode = types.GroupMemberAddModeAllMember
+	default:
+		return errResult("member_add_mode must be admins or all, got %q", in.MemberAddMode)
+	}
+	path := strings.TrimSpace(in.Path)
+	if name == "" && in.Description == nil && path == "" && in.Announce == nil && in.Locked == nil && in.JoinApproval == nil && mode == "" {
+		return errResult("nothing to change: give name, description, path, announce, locked, join_approval or member_add_mode")
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if msg := s.groupBlocked(not); msg != "" {
+		return errResult("%s", msg)
+	}
+	w := newWrapper(s.now())
+	var photo *outgoing.GroupPhoto
+	if path != "" {
+		policy, err := s.filePolicy()
+		if err != nil {
+			return errResult("%s: the send-file settings cannot be read: %v", not, err)
+		}
+		if photo, err = outgoing.PrepareGroupPhoto(policy, path); err != nil {
+			return errResult("%s: %s", not, w.wrap(err.Error()))
+		}
+	}
+	// The calls run to the end on their own deadline once they started.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	defer cancel()
+	g, msg, err := s.groupFor(ctx, w, in.Chat, not)
+	if err != nil || msg != "" {
+		if err != nil {
+			return nil, err
+		}
+		return errResult("%s", msg)
+	}
+
+	var steps []groupStep
+	if name != "" {
+		steps = append(steps, groupStep{"name", "set to " + w.wrap(name), false, func(ctx context.Context) error {
+			return s.Groups.SetGroupName(ctx, g.jid, name)
+		}})
+	}
+	if d := in.Description; d != nil {
+		steps = append(steps, groupStep{"description", onOff(*d == "", "removed", "set"), false, func(ctx context.Context) error {
+			return s.Groups.SetGroupTopic(ctx, g.jid, g.info.TopicID, *d)
+		}})
+	}
+	if photo != nil {
+		steps = append(steps, groupStep{"photo", "set from " + w.wrap(photo.FileName), false, func(ctx context.Context) error {
+			return s.Groups.SetGroupPhoto(ctx, g.jid, photo.Data)
+		}})
+	}
+	if v := in.Announce; v != nil {
+		steps = append(steps, groupStep{"announce", onOff(*v, "on: only admins send messages", "off: everyone sends messages"), true,
+			func(ctx context.Context) error { return s.Groups.SetGroupAnnounce(ctx, g.jid, *v) }})
+	}
+	if v := in.Locked; v != nil {
+		steps = append(steps, groupStep{"locked", onOff(*v, "on: only admins change name, description and photo", "off: everyone changes them"), true,
+			func(ctx context.Context) error { return s.Groups.SetGroupLocked(ctx, g.jid, *v) }})
+	}
+	if v := in.JoinApproval; v != nil {
+		steps = append(steps, groupStep{"join_approval", onOff(*v, "on: admins approve who joins by link", "off: anyone with the link joins"), true,
+			func(ctx context.Context) error { return s.Groups.SetGroupJoinApprovalMode(ctx, g.jid, *v) }})
+	}
+	if mode != "" {
+		steps = append(steps, groupStep{"member_add_mode", onOff(mode == types.GroupMemberAddModeAdmin, "only admins add members", "every member adds members"), true,
+			func(ctx context.Context) error { return s.Groups.SetGroupMemberAddMode(ctx, g.jid, mode) }})
+	}
+	if !g.me.IsAdmin {
+		for _, st := range steps {
+			if st.admin || g.info.IsLocked {
+				what := "change its settings"
+				if !st.admin {
+					what = "change its " + st.what + " while it is locked"
+				}
+				return errResult("%s", g.notAdmin(not, what))
+			}
+		}
+	}
+
+	var b strings.Builder
+	done, stopped := 0, false
+	for _, st := range steps {
+		if stopped {
+			fmt.Fprintf(&b, "- %s: not tried\n", st.what)
+			continue
+		}
+		err := st.do(ctx)
+		switch {
+		case err == nil:
+			done++
+			fmt.Fprintf(&b, "- %s: %s\n", st.what, st.done)
+		case rateLimited(err):
+			stopped = true
+			fmt.Fprintf(&b, "- %s: not changed: %s\n", st.what, rateLimitText)
+		default:
+			fmt.Fprintf(&b, "- %s: not changed: %v\n", st.what, err)
+		}
+		if err == nil && st.what == "name" {
+			if err := store.SetChatName(ctx, s.DB, g.chat.ID, name); err != nil {
+				s.logger().Warn("store group name", "err", err)
+			}
+		}
+		if err == nil && st.what == "description" {
+			if _, err := s.DB.ExecContext(ctx, `UPDATE chats SET description = ? WHERE id = ?`, *in.Description, g.chat.ID); err != nil {
+				s.logger().Warn("store group description", "err", err)
+			}
+		}
+	}
+	head := fmt.Sprintf("Changed %s, %d of %d changes made:\n", g.label, done, len(steps))
+	if done == 0 {
+		return errResult("%s: %s:\n%s", not, g.label, strings.TrimRight(b.String(), "\n"))
+	}
+	return textResult(head + strings.TrimRight(b.String(), "\n")), nil
 }
 
 // ---- whatsapp_group_create ----

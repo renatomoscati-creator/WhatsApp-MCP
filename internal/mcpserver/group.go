@@ -34,11 +34,16 @@ type GroupAdmin interface {
 	SetGroupLocked(ctx context.Context, jid types.JID, locked bool) error
 	SetGroupJoinApprovalMode(ctx context.Context, jid types.JID, on bool) error
 	SetGroupMemberAddMode(ctx context.Context, jid types.JID, mode types.GroupMemberAddMode) error
+	UpdateGroupParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
+	GetGroupRequestParticipants(ctx context.Context, jid types.JID) ([]types.GroupParticipantRequest, error)
+	UpdateGroupRequestParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error)
+	LeaveGroup(ctx context.Context, jid types.JID) error
 }
 
 const (
-	toolGroupCreate = "whatsapp_group_create"
-	toolGroupUpdate = "whatsapp_group_update"
+	toolGroupCreate  = "whatsapp_group_create"
+	toolGroupUpdate  = "whatsapp_group_update"
+	toolGroupMembers = "whatsapp_group_members"
 )
 
 // Group limits, each in one place so it can change alone.
@@ -74,6 +79,15 @@ func (s *Server) addGroupTools(srv *mcp.Server) {
 		InputSchema: schemaFor[groupUpdateIn](map[string][]any{"member_add_mode": {"admins", "all"}}),
 		Annotations: groupAnnotations("Change a WhatsApp group", false),
 	}, s.groupUpdate)
+
+	addTool(srv, &mcp.Tool{
+		Name: toolGroupMembers,
+		Description: fmt.Sprintf("Manage a group's members, only when the user asks: add up to %d people they know (saved or chatted with), "+
+			"remove, promote or demote members, list, approve or reject requests to join, or leave. "+
+			"Every action but leave needs admin; add does not when the group lets every member add.", maxGroupPeople),
+		InputSchema: schemaFor[groupMembersIn](map[string][]any{"action": memberActionNames()}),
+		Annotations: groupAnnotations("Manage WhatsApp group members", true),
+	}, s.groupMembers)
 }
 
 // groupBlocked explains why no group change can be made now, starting with
@@ -105,37 +119,51 @@ func (w wrapper) who(r *recipient) string {
 	return personID(r.person.ID) + " " + w.label(r.person)
 }
 
-// resolveMembers resolves the people a group tool adds, all of them before
+// resolvePeople resolves the people a group tool names, all of them before
 // any call to WhatsApp: an id, number or name it cannot resolve to exactly
-// one person, a group, me or a person named twice refuses the call (msg).
-// A person neither saved nor someone the user wrote with is refused alone.
-func (s *Server) resolveMembers(ctx context.Context, w wrapper, args []string) (ok []*recipient, refused []refusal, msg string, err error) {
+// one person, a group, me or a person named twice refuses the call (msg);
+// me says what to do instead of naming me.
+func (s *Server) resolvePeople(ctx context.Context, args []string, me string) ([]*recipient, string, error) {
 	if len(args) == 0 {
-		return nil, nil, "name at least one person: " + peopleHelp, nil
+		return nil, "name at least one person: " + peopleHelp, nil
 	}
 	if len(args) > maxGroupPeople {
-		return nil, nil, fmt.Sprintf("%d people named: at most %d per call", len(args), maxGroupPeople), nil
+		return nil, fmt.Sprintf("%d people named: at most %d per call", len(args), maxGroupPeople), nil
 	}
+	var out []*recipient
 	seen := map[types.JID]string{}
 	for _, a := range args {
 		r, msg, err := s.resolveRecipient(ctx, a)
 		if err != nil {
-			return nil, nil, "", err
+			return nil, "", err
 		}
 		if msg != "" {
 			msg = strings.TrimPrefix(strings.TrimPrefix(msg, "Not sent: "), "to is required: ")
-			return nil, nil, fmt.Sprintf("%q: %s", a, strings.ReplaceAll(msg, "with to set to ", "with ")), nil
+			return nil, fmt.Sprintf("%q: %s", a, strings.ReplaceAll(msg, "with to set to ", "with ")), nil
 		}
 		switch {
 		case r.kind == "group":
-			return nil, nil, fmt.Sprintf("%q is a group: name people", a), nil
+			return nil, fmt.Sprintf("%q is a group: name people", a), nil
 		case r.person != nil && r.person.IsMe:
-			return nil, nil, fmt.Sprintf("%q is you: leave yourself out", a), nil
+			return nil, fmt.Sprintf("%q is you: %s", a, me), nil
 		}
 		if prev, dup := seen[r.jid]; dup {
-			return nil, nil, fmt.Sprintf("%q and %q are the same person: name each once", prev, a), nil
+			return nil, fmt.Sprintf("%q and %q are the same person: name each once", prev, a), nil
 		}
 		seen[r.jid] = a
+		out = append(out, r)
+	}
+	return out, "", nil
+}
+
+// resolveMembers resolves the people a group tool adds (see resolvePeople).
+// A person neither saved nor someone the user wrote with is refused alone.
+func (s *Server) resolveMembers(ctx context.Context, w wrapper, args []string) (ok []*recipient, refused []refusal, msg string, err error) {
+	rs, msg, err := s.resolvePeople(ctx, args, "leave yourself out")
+	if err != nil || msg != "" {
+		return nil, nil, msg, err
+	}
+	for _, r := range rs {
 		known := r.exchanged
 		if !known && r.person != nil {
 			c, found, err := store.PersonCandidateByID(ctx, s.DB, r.person.ID)
@@ -214,9 +242,7 @@ func peopleLines(w wrapper, rs []*recipient, ps []types.GroupParticipant, refuse
 		}
 		fmt.Fprintf(&b, "- %s: %s\n", w.who(r), text)
 	}
-	for _, x := range refused {
-		fmt.Fprintf(&b, "- %s: %s\n", x.who, x.why)
-	}
+	b.WriteString(refusalLines(refused))
 	return b.String(), added
 }
 
@@ -457,6 +483,315 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		return errResult("%s: %s:\n%s", not, g.label, strings.TrimRight(b.String(), "\n"))
 	}
 	return textResult(head + strings.TrimRight(b.String(), "\n")), nil
+}
+
+// ---- whatsapp_group_members ----
+
+type groupMembersIn struct {
+	Chat   string   `json:"chat" jsonschema:"the group: c_N or its exact name"`
+	Action string   `json:"action" jsonschema:"what to do"`
+	People []string `json:"people,omitempty" jsonschema:"the people (p_N, c_N of their chat, a phone number or an exact name); not for requests and leave"`
+}
+
+// memberAction is one action of whatsapp_group_members.
+type memberAction struct {
+	name   string
+	done   string // the result word: "removed"
+	change whatsmeow.ParticipantChange
+	req    whatsmeow.ParticipantRequestChange
+}
+
+var memberActions = []memberAction{
+	{name: "add", done: "added", change: whatsmeow.ParticipantChangeAdd},
+	{name: "remove", done: "removed", change: whatsmeow.ParticipantChangeRemove},
+	{name: "promote", done: "made admin", change: whatsmeow.ParticipantChangePromote},
+	{name: "demote", done: "no longer admin", change: whatsmeow.ParticipantChangeDemote},
+	{name: "approve", done: "approved", req: whatsmeow.ParticipantChangeApprove},
+	{name: "reject", done: "rejected", req: whatsmeow.ParticipantChangeReject},
+	{name: "requests"},
+	{name: "leave"},
+}
+
+func memberActionNames() []any {
+	out := make([]any, len(memberActions))
+	for i, a := range memberActions {
+		out[i] = a.name
+	}
+	return out
+}
+
+// sameAccount reports whether p is r: under any JID WhatsApp lists for p
+// and any JID stored for r.
+func sameAccount(r *recipient, jids ...types.JID) bool {
+	mine := append([]string{r.jid.ToNonAD().String()}, r.jids...)
+	for _, j := range jids {
+		if !j.IsEmpty() && slices.Contains(mine, j.ToNonAD().String()) {
+			return true
+		}
+	}
+	return false
+}
+
+// answerFor finds the participant WhatsApp answered for the member p.
+func answerFor(p *types.GroupParticipant, ans []types.GroupParticipant) *types.GroupParticipant {
+	for i := range ans {
+		for _, j := range []types.JID{ans[i].JID, ans[i].PhoneNumber, ans[i].LID} {
+			for _, k := range []types.JID{p.JID, p.PhoneNumber, p.LID} {
+				if !j.IsEmpty() && !k.IsEmpty() && j.ToNonAD() == k.ToNonAD() {
+					return &ans[i]
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// requester renders an account that asked to join: its person if stored.
+func (s *Server) requester(ctx context.Context, w wrapper, jid types.JID) string {
+	p, err := store.PersonByJID(ctx, s.DB, jid.ToNonAD().String())
+	if err != nil {
+		s.logger().Warn("person of a join request", "err", err)
+	}
+	if p != nil {
+		return personID(p.ID) + " " + w.label(p)
+	}
+	if jid.Server == types.DefaultUserServer {
+		return people.FormatPhone("+" + jid.User)
+	}
+	return "an account whose number WhatsApp hides (" + jid.User + ")"
+}
+
+// target is one person a member action acts on, under the JID WhatsApp
+// lists them by in this group.
+type target struct {
+	who string
+	jid types.JID
+	p   *types.GroupParticipant // the member, for remove, promote, demote
+}
+
+func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in groupMembersIn) (*mcp.CallToolResult, error) {
+	const not = "Not changed"
+	i := slices.IndexFunc(memberActions, func(a memberAction) bool { return a.name == in.Action })
+	if i < 0 {
+		return errResult("action must be one of add, remove, promote, demote, approve, reject, requests, leave; got %q", in.Action)
+	}
+	act := memberActions[i]
+	list := act.name == "requests" || act.name == "leave"
+	if list && len(in.People) > 0 {
+		return errResult("action %s takes no people", act.name)
+	}
+	w := newWrapper(s.now())
+	var rs []*recipient
+	var refused []refusal
+	if !list {
+		var msg string
+		var err error
+		if act.name == "add" {
+			rs, refused, msg, err = s.resolveMembers(ctx, w, in.People)
+		} else {
+			rs, msg, err = s.resolvePeople(ctx, in.People, "use action leave to leave the group")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if msg != "" {
+			return errResult("%s: %s", not, msg)
+		}
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if msg := s.groupBlocked(not); msg != "" {
+		return errResult("%s", msg)
+	}
+	// The calls run to the end on their own deadline once they started.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	defer cancel()
+	g, msg, err := s.groupFor(ctx, w, in.Chat, not)
+	if err != nil {
+		return nil, err
+	}
+	if msg != "" {
+		return errResult("%s", msg)
+	}
+	switch {
+	case act.name == "leave":
+		return s.leaveGroup(ctx, g)
+	case act.name == "add" && !g.me.IsAdmin && g.info.MemberAddMode != types.GroupMemberAddModeAllMember:
+		return errResult("%s", g.notAdmin(not, "add members"))
+	case act.name == "requests" && !g.me.IsAdmin:
+		return errResult("%s", g.notAdmin(not, "see requests to join"))
+	case act.name != "add" && !g.me.IsAdmin:
+		return errResult("%s", g.notAdmin(not, act.name+" "+onOff(act.req != "", "requests to join", "members")))
+	}
+
+	var targets []target
+	switch {
+	case act.name == "add":
+		if rs, refused, err = s.precheckMembers(ctx, w, rs, refused); err != nil {
+			return nil, err
+		}
+		if len(rs) == 0 {
+			return errResult("%s: nobody could be added.\n%s", not, strings.TrimRight(refusalLines(refused), "\n"))
+		}
+		for _, r := range rs {
+			targets = append(targets, target{who: w.who(r), jid: r.jid})
+		}
+	case act.req != "" || act.name == "requests":
+		reqs, err := s.Groups.GetGroupRequestParticipants(ctx, g.jid)
+		if msg := groupCallProblem(err, "cannot read the requests to join"); msg != "" {
+			return errResult("%s: %s: %s", not, g.label, msg)
+		}
+		if act.name == "requests" {
+			if len(reqs) == 0 {
+				return textResult(fmt.Sprintf("No pending requests to join %s.", g.label)), nil
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "%d pending %s to join %s:\n", len(reqs), onOff(len(reqs) == 1, "request", "requests"), g.label)
+			for _, q := range reqs {
+				fmt.Fprintf(&b, "- %s, asked %s\n", s.requester(ctx, w, q.JID), w.ts(q.RequestedAt.Unix()))
+			}
+			return textResult(strings.TrimRight(b.String(), "\n")), nil
+		}
+		for _, r := range rs {
+			k := slices.IndexFunc(reqs, func(q types.GroupParticipantRequest) bool { return sameAccount(r, q.JID) })
+			if k < 0 {
+				refused = append(refused, refusal{w.who(r), "no pending request to join"})
+				continue
+			}
+			targets = append(targets, target{who: w.who(r), jid: reqs[k].JID})
+		}
+	default:
+		for _, r := range rs {
+			k := slices.IndexFunc(g.info.Participants, func(p types.GroupParticipant) bool { return sameAccount(r, p.JID, p.PhoneNumber, p.LID) })
+			switch {
+			case k < 0:
+				refused = append(refused, refusal{w.who(r), "not a member"})
+			case act.name == "promote" && g.info.Participants[k].IsAdmin:
+				refused = append(refused, refusal{w.who(r), "already an admin"})
+			case act.name == "demote" && !g.info.Participants[k].IsAdmin:
+				refused = append(refused, refusal{w.who(r), "not an admin"})
+			default:
+				p := &g.info.Participants[k]
+				targets = append(targets, target{who: w.who(r), jid: p.JID, p: p})
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return errResult("%s: %s:\n%s", not, g.label, strings.TrimRight(refusalLines(refused), "\n"))
+	}
+
+	jids := make([]types.JID, len(targets))
+	for k, t := range targets {
+		jids[k] = t.jid
+	}
+	var ans []types.GroupParticipant
+	if act.req != "" {
+		ans, err = s.Groups.UpdateGroupRequestParticipants(ctx, g.jid, jids, act.req)
+	} else {
+		ans, err = s.Groups.UpdateGroupParticipants(ctx, g.jid, jids, act.change)
+	}
+	if timedOut(err) {
+		s.refreshGroup(ctx, g)
+		return errResult("WhatsApp did not answer in time: the change may have happened. Check %s with whatsapp_read_chat before trying again.", g.label)
+	}
+	if msg := groupCallProblem(err, ""); msg != "" {
+		return errResult("%s: %s: %s", not, g.label, msg)
+	}
+	var b strings.Builder
+	done := 0
+	for k, t := range targets {
+		var text string
+		var ok bool
+		if act.name == "add" {
+			ok, text = participantOutcome(participantFor(rs[k], ans))
+		} else {
+			ok, text = memberOutcome(act, answerFor(&types.GroupParticipant{JID: t.jid, PhoneNumber: phoneOf(t), LID: lidOf(t)}, ans))
+		}
+		if ok {
+			done++
+		}
+		fmt.Fprintf(&b, "- %s: %s\n", t.who, text)
+	}
+	b.WriteString(refusalLines(refused))
+	s.refreshGroup(ctx, g)
+	return textResult(fmt.Sprintf("Changed %s: %d of %d %s:\n%s", g.label, done, len(targets)+len(refused), act.done,
+		strings.TrimRight(b.String(), "\n"))), nil
+}
+
+func phoneOf(t target) types.JID {
+	if t.p != nil {
+		return t.p.PhoneNumber
+	}
+	return types.EmptyJID
+}
+
+func lidOf(t target) types.JID {
+	if t.p != nil {
+		return t.p.LID
+	}
+	return types.EmptyJID
+}
+
+// memberOutcome words WhatsApp's answer for one person of a remove,
+// promote, demote, approve or reject.
+func memberOutcome(act memberAction, p *types.GroupParticipant) (bool, string) {
+	switch {
+	case p == nil:
+		return false, "not " + act.done + ": WhatsApp did not answer for them"
+	case p.Error == 0:
+		return true, act.done
+	}
+	return false, fmt.Sprintf("not %s (WhatsApp error %d)", act.done, p.Error)
+}
+
+// refusalLines renders the people a group tool left out, one per line.
+func refusalLines(refused []refusal) string {
+	var b strings.Builder
+	for _, x := range refused {
+		fmt.Fprintf(&b, "- %s: %s\n", x.who, x.why)
+	}
+	return b.String()
+}
+
+// groupCallProblem words a failed group call; "" when err is nil.
+func groupCallProblem(err error, what string) string {
+	switch {
+	case err == nil:
+		return ""
+	case rateLimited(err):
+		return rateLimitText
+	case errors.Is(err, whatsmeow.ErrIQNotAuthorized), errors.Is(err, whatsmeow.ErrIQForbidden):
+		return "WhatsApp refused: you are not an admin of it"
+	case what != "":
+		return fmt.Sprintf("%s: %v", what, err)
+	}
+	return err.Error()
+}
+
+// refreshGroup stores the group as WhatsApp lists it after a change.
+func (s *Server) refreshGroup(ctx context.Context, g *groupTarget) {
+	info, err := s.Groups.GetGroupInfo(ctx, g.jid)
+	if err == nil {
+		_, err = s.storeGroup(ctx, info)
+	}
+	if err != nil {
+		s.logger().Warn("refresh group after a change", "group", g.jid, "err", err)
+	}
+}
+
+// leaveGroup leaves g; the stored member list goes with it.
+func (s *Server) leaveGroup(ctx context.Context, g *groupTarget) (*mcp.CallToolResult, error) {
+	err := s.Groups.LeaveGroup(ctx, g.jid)
+	if timedOut(err) {
+		return errResult("WhatsApp did not answer in time: you may have left %s. Check with whatsapp_read_chat before trying again.", g.label)
+	}
+	if msg := groupCallProblem(err, ""); msg != "" {
+		return errResult("Not left: %s: %s", g.label, msg)
+	}
+	if err := store.ForgetGroupMembers(ctx, s.DB, g.chat.ID); err != nil {
+		s.logger().Warn("forget group members", "err", err)
+	}
+	return textResult(fmt.Sprintf("Left %s. Its messages stay in the archive.", g.label)), nil
 }
 
 // ---- whatsapp_group_create ----

@@ -136,6 +136,19 @@ func (f *fakeAdmin) SetGroupMemberAddMode(context.Context, types.JID, types.Grou
 	f.calls++
 	return nil
 }
+func (f *fakeAdmin) UpdateGroupParticipants(context.Context, types.JID, []types.JID, whatsmeow.ParticipantChange) ([]types.GroupParticipant, error) {
+	f.calls++
+	return nil, nil
+}
+func (f *fakeAdmin) GetGroupRequestParticipants(context.Context, types.JID) ([]types.GroupParticipantRequest, error) {
+	f.calls++
+	return nil, nil
+}
+func (f *fakeAdmin) UpdateGroupRequestParticipants(context.Context, types.JID, []types.JID, whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error) {
+	f.calls++
+	return nil, nil
+}
+func (f *fakeAdmin) LeaveGroup(context.Context, types.JID) error { f.calls++; return nil }
 
 // Group calls go out only while paired, logged in and connected, like sends.
 func TestGroupCallsNeedConnection(t *testing.T) {

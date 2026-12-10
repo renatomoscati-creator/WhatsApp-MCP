@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,74 @@ type fakeGroupAdmin struct {
 	photos    [][]byte
 	n         int
 	errs      map[string]error // by call: "name", "announce", ...
+	requests  []types.GroupParticipantRequest
+}
+
+func (f *fakeGroupAdmin) UpdateGroupParticipants(_ context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var names []string
+	var out []types.GroupParticipant
+	g := f.groups[jid]
+	for _, j := range changes {
+		names = append(names, j.String())
+		code := f.codes[j.User]
+		out = append(out, types.GroupParticipant{JID: j, Error: code})
+		if code != 0 || g == nil {
+			continue
+		}
+		k := slices.IndexFunc(g.Participants, func(p types.GroupParticipant) bool { return p.JID == j })
+		switch {
+		case action == whatsmeow.ParticipantChangeAdd:
+			g.Participants = append(g.Participants, types.GroupParticipant{JID: j, PhoneNumber: j})
+		case k < 0:
+		case action == whatsmeow.ParticipantChangeRemove:
+			g.Participants = slices.Delete(g.Participants, k, k+1)
+		default:
+			g.Participants[k].IsAdmin = action == whatsmeow.ParticipantChangePromote
+		}
+	}
+	f.record(string(action) + " " + strings.Join(names, ","))
+	return out, f.errs[string(action)]
+}
+
+func (f *fakeGroupAdmin) GetGroupRequestParticipants(_ context.Context, jid types.JID) ([]types.GroupParticipantRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("requests")
+	return f.requests, nil
+}
+
+func (f *fakeGroupAdmin) UpdateGroupRequestParticipants(_ context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var names []string
+	var out []types.GroupParticipant
+	for _, j := range changes {
+		names = append(names, j.String())
+		out = append(out, types.GroupParticipant{JID: j})
+	}
+	f.record(string(action) + " " + strings.Join(names, ","))
+	return out, nil
+}
+
+func (f *fakeGroupAdmin) LeaveGroup(_ context.Context, jid types.JID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("leave")
+	delete(f.groups, jid)
+	return nil
+}
+
+// changes lists the calls that change something: every call but reads.
+func (f *fakeGroupAdmin) changes() []string {
+	var out []string
+	for _, c := range f.callList() {
+		if !strings.HasPrefix(c, "info ") && c != "requests" {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // set records a settings call and applies it to the stored group.
@@ -383,7 +452,7 @@ func TestGroupToolAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{toolGroupCreate: false, toolGroupUpdate: false}
+	want := map[string]bool{toolGroupCreate: false, toolGroupUpdate: false, toolGroupMembers: true}
 	for _, tl := range tools.Tools {
 		destructive, ok := want[tl.Name]
 		if !ok {
@@ -475,5 +544,112 @@ func TestGroupUpdateStopsOnRateLimit(t *testing.T) {
 	mustContain(t, text, "1 of 4 changes made", "- name: not changed: x: ", "- description: set", "- announce: not changed: WhatsApp is rate-limiting", "- locked: not tried")
 	if calls := g.groups.callList(); len(calls) != 4 {
 		t.Fatalf("calls = %v", calls)
+	}
+}
+
+// Remove, promote and demote act on a member under the JID the group lists
+// them by: in a group of LIDs, the LID, even when named by number.
+func TestGroupMembersChange(t *testing.T) {
+	g := newGroupEnv(t)
+	g.groups.calcetto(true)
+	marco := g.id(t, "p_", `SELECT person_id FROM jids WHERE jid = '393331111111@s.whatsapp.net'`)
+	text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "remove", "people": []string{"+39 333 555 5555", "+39 333 999 0000"}})
+	if isErr {
+		t.Fatal(text)
+	}
+	mustContain(t, text, "Changed group ", ": 1 of 2 removed:", "- +39 333 555 5555: removed", "- +39 333 999 0000: not a member")
+	if got := g.one(t, `SELECT COUNT(*) FROM group_members m JOIN chats c ON c.id = m.chat_id WHERE c.name = 'Calcetto'`); got != "2" {
+		t.Fatalf("%s members stored after the removal", got)
+	}
+	text, _ = call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "promote", "people": []string{marco}})
+	mustContain(t, text, "1 of 1 made admin", marco+" ")
+	text, isErr = call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "promote", "people": []string{marco}})
+	if !isErr || !strings.Contains(text, ": already an admin") {
+		t.Fatalf("promote an admin:\n%s", text)
+	}
+	text, _ = call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "demote", "people": []string{marco}})
+	mustContain(t, text, "1 of 1 no longer admin")
+	want := "remove 555555555555555@lid|promote 393331111111@s.whatsapp.net|demote 393331111111@s.whatsapp.net"
+	if got := strings.Join(g.groups.changes(), "|"); got != want {
+		t.Fatalf("changes:\n got %s\nwant %s", got, want)
+	}
+}
+
+// Adding needs admin unless every member may add, takes only people the
+// user knows, and words WhatsApp's answer per person.
+func TestGroupMembersAdd(t *testing.T) {
+	g := newGroupEnv(t)
+	jid := g.groups.calcetto(false)
+	args := map[string]any{"chat": "Calcetto", "action": "add", "people": []string{"+39 333 222 2222", "+39 333 555 0000"}}
+	if text, isErr := call(t, g.cs, toolGroupMembers, args); !isErr || !strings.Contains(text, "only admins can add members") {
+		t.Fatalf("not admin:\n%s", text)
+	}
+	g.groups.groups[jid].MemberAddMode = types.GroupMemberAddModeAllMember
+	g.groups.codes["393332222222"] = 403
+	text, isErr := call(t, g.cs, toolGroupMembers, args)
+	if isErr {
+		t.Fatal(text)
+	}
+	mustContain(t, text, "0 of 2 added:", "(+39 333 222 2222): not added: their privacy settings", "- +39 333 555 0000: "+notKnown)
+	if got := strings.Join(g.groups.changes(), "|"); got != "add 393332222222@s.whatsapp.net" {
+		t.Fatalf("changes = %s", got)
+	}
+}
+
+// Join requests: listed as people, approved or rejected only when pending.
+func TestGroupMembersRequests(t *testing.T) {
+	g := newGroupEnv(t)
+	g.groups.calcetto(true)
+	asker := types.NewJID("393336666666", types.DefaultUserServer)
+	g.groups.requests = []types.GroupParticipantRequest{{JID: asker, RequestedAt: t0.Add(time.Hour)}}
+	text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "requests"})
+	if isErr {
+		t.Fatal(text)
+	}
+	mustContain(t, text, "1 pending request to join group ", "- +39 333 666 6666, asked 12 Oct 11:00")
+	text, isErr = call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "approve", "people": []string{"+39 333 666 6666", "+39 333 111 1111"}})
+	if isErr {
+		t.Fatal(text)
+	}
+	mustContain(t, text, "1 of 2 approved:", "- +39 333 666 6666: approved", "(+39 333 111 1111): no pending request to join")
+	if got := strings.Join(g.groups.changes(), "|"); got != "approve 393336666666@s.whatsapp.net" {
+		t.Fatalf("changes = %s", got)
+	}
+	if text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "requests", "people": []string{"x"}}); !isErr || !strings.Contains(text, "takes no people") {
+		t.Fatalf("requests with people:\n%s", text)
+	}
+}
+
+// Leaving needs no admin; the stored member list goes. Every other action
+// of a member who is not an admin is refused before any change.
+func TestGroupMembersLeaveAndRefusals(t *testing.T) {
+	g := newGroupEnv(t)
+	g.groups.calcetto(false)
+	for _, a := range []string{"remove", "promote", "demote", "approve", "reject"} {
+		text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": a, "people": []string{"+39 333 111 1111"}})
+		if !isErr || !strings.Contains(text, "you are not an admin of group") {
+			t.Fatalf("%s:\n%s", a, text)
+		}
+	}
+	if text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "requests"}); !isErr || !strings.Contains(text, "only admins can see requests") {
+		t.Fatalf("requests:\n%s", text)
+	}
+	if text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "remove", "people": []string{"Marco"}}); !isErr || !strings.Contains(text, "names 2 recipients") {
+		t.Fatalf("ambiguous:\n%s", text)
+	}
+	g.status.set(wa.StateDisconnected, "")
+	if text, _ := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "leave"}); !strings.Contains(text, "WhatsApp is disconnected") {
+		t.Fatalf("disconnected:\n%s", text)
+	}
+	if c := g.groups.changes(); len(c) != 0 {
+		t.Fatalf("changes = %v", c)
+	}
+	g.status.set(wa.StateConnected, "")
+	text, isErr := call(t, g.cs, toolGroupMembers, map[string]any{"chat": "Calcetto", "action": "leave"})
+	if isErr || !strings.Contains(text, "Left group ") {
+		t.Fatalf("leave:\n%s", text)
+	}
+	if got := g.one(t, `SELECT COALESCE(members_at, 'none') || '|' || (SELECT COUNT(*) FROM group_members) FROM chats WHERE kind = 'group'`); got != "none|0" {
+		t.Fatalf("after leaving: %s", got)
 	}
 }

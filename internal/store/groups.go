@@ -155,3 +155,19 @@ func GroupDetailsOf(ctx context.Context, e Execer, chatID int64) (GroupDetails, 
 	}
 	return g, rows.Err()
 }
+
+// PersonByJID returns the person a JID belongs to, or nil.
+func PersonByJID(ctx context.Context, e Execer, jid string) (*PersonRef, error) {
+	var id sql.NullInt64
+	var name, source, phone sql.NullString
+	var isMe sql.NullBool
+	err := e.QueryRowContext(ctx, `SELECT p.id, p.display_name, p.name_source, p.phone_e164, p.is_me
+		FROM jids j JOIN persons p ON p.id = j.person_id WHERE j.jid = ?`, jid).Scan(&id, &name, &source, &phone, &isMe)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return scanPerson(id, name, source, phone, isMe), nil
+}

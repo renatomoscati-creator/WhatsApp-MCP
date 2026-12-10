@@ -19,6 +19,10 @@ type groupAdmin interface {
 	SetGroupLocked(ctx context.Context, jid types.JID, locked bool) error
 	SetGroupJoinApprovalMode(ctx context.Context, jid types.JID, mode bool) error
 	SetGroupMemberAddMode(ctx context.Context, jid types.JID, mode types.GroupMemberAddMode) error
+	UpdateGroupParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error)
+	GetGroupRequestParticipants(ctx context.Context, jid types.JID) ([]types.GroupParticipantRequest, error)
+	UpdateGroupRequestParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error)
+	LeaveGroup(ctx context.Context, jid types.JID) error
 }
 
 // groupsReady returns the group API when the client can act now, like ready.
@@ -116,4 +120,41 @@ func (c *Client) SetGroupMemberAddMode(ctx context.Context, jid types.JID, mode 
 		return err
 	}
 	return g.SetGroupMemberAddMode(ctx, jid, mode)
+}
+
+// UpdateGroupParticipants adds, removes, promotes or demotes members; the
+// answer holds an error code per person WhatsApp did not change.
+func (c *Client) UpdateGroupParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error) {
+	g, err := c.groupsReady()
+	if err != nil {
+		return nil, err
+	}
+	return g.UpdateGroupParticipants(ctx, jid, changes, action)
+}
+
+// GetGroupRequestParticipants lists the pending requests to join a group.
+func (c *Client) GetGroupRequestParticipants(ctx context.Context, jid types.JID) ([]types.GroupParticipantRequest, error) {
+	g, err := c.groupsReady()
+	if err != nil {
+		return nil, err
+	}
+	return g.GetGroupRequestParticipants(ctx, jid)
+}
+
+// UpdateGroupRequestParticipants approves or rejects requests to join.
+func (c *Client) UpdateGroupRequestParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error) {
+	g, err := c.groupsReady()
+	if err != nil {
+		return nil, err
+	}
+	return g.UpdateGroupRequestParticipants(ctx, jid, changes, action)
+}
+
+// LeaveGroup leaves a group.
+func (c *Client) LeaveGroup(ctx context.Context, jid types.JID) error {
+	g, err := c.groupsReady()
+	if err != nil {
+		return err
+	}
+	return g.LeaveGroup(ctx, jid)
 }

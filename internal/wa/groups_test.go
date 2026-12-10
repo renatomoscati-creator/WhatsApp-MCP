@@ -149,6 +149,10 @@ func (f *fakeAdmin) UpdateGroupRequestParticipants(context.Context, types.JID, [
 	return nil, nil
 }
 func (f *fakeAdmin) LeaveGroup(context.Context, types.JID) error { f.calls++; return nil }
+func (f *fakeAdmin) GetGroupInviteLink(context.Context, types.JID, bool) (string, error) {
+	f.calls++
+	return "", nil
+}
 
 // Group calls go out only while paired, logged in and connected, like sends.
 func TestGroupCallsNeedConnection(t *testing.T) {

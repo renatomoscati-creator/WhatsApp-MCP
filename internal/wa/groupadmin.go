@@ -23,6 +23,7 @@ type groupAdmin interface {
 	GetGroupRequestParticipants(ctx context.Context, jid types.JID) ([]types.GroupParticipantRequest, error)
 	UpdateGroupRequestParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error)
 	LeaveGroup(ctx context.Context, jid types.JID) error
+	GetGroupInviteLink(ctx context.Context, jid types.JID, reset bool) (string, error)
 }
 
 // groupsReady returns the group API when the client can act now, like ready.
@@ -157,4 +158,14 @@ func (c *Client) LeaveGroup(ctx context.Context, jid types.JID) error {
 		return err
 	}
 	return g.LeaveGroup(ctx, jid)
+}
+
+// GetGroupInviteLink returns a group's invite link; reset revokes the old
+// one and returns a new one.
+func (c *Client) GetGroupInviteLink(ctx context.Context, jid types.JID, reset bool) (string, error) {
+	g, err := c.groupsReady()
+	if err != nil {
+		return "", err
+	}
+	return g.GetGroupInviteLink(ctx, jid, reset)
 }

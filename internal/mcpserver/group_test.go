@@ -37,6 +37,17 @@ type fakeGroupAdmin struct {
 	n         int
 	errs      map[string]error // by call: "name", "announce", ...
 	requests  []types.GroupParticipantRequest
+	linkErr   error
+}
+
+func (f *fakeGroupAdmin) GetGroupInviteLink(_ context.Context, jid types.JID, reset bool) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record(fmt.Sprint("link reset=", reset))
+	if f.linkErr != nil {
+		return "", f.linkErr
+	}
+	return "https://chat.whatsapp.com/" + onOff(reset, "NEW", "OLD"), nil
 }
 
 func (f *fakeGroupAdmin) UpdateGroupParticipants(_ context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantChange) ([]types.GroupParticipant, error) {
@@ -452,7 +463,7 @@ func TestGroupToolAnnotations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]bool{toolGroupCreate: false, toolGroupUpdate: false, toolGroupMembers: true}
+	want := map[string]bool{toolGroupCreate: false, toolGroupUpdate: false, toolGroupMembers: true, toolGroupInvite: true}
 	for _, tl := range tools.Tools {
 		destructive, ok := want[tl.Name]
 		if !ok {
@@ -651,5 +662,41 @@ func TestGroupMembersLeaveAndRefusals(t *testing.T) {
 	}
 	if got := g.one(t, `SELECT COALESCE(members_at, 'none') || '|' || (SELECT COUNT(*) FROM group_members) FROM chats WHERE kind = 'group'`); got != "none|0" {
 		t.Fatalf("after leaving: %s", got)
+	}
+}
+
+// The link is read or reset with one call each; WhatsApp's refusals are
+// worded as not admin and not in the group.
+func TestGroupInvite(t *testing.T) {
+	g := newGroupEnv(t)
+	text, isErr := call(t, g.cs, toolGroupInvite, map[string]any{"chat": "Calcetto", "action": "get"})
+	if isErr || !strings.Contains(text, "Invite link of group ") || !strings.Contains(text, ": https://chat.whatsapp.com/OLD") {
+		t.Fatalf("get:\n%s", text)
+	}
+	text, isErr = call(t, g.cs, toolGroupInvite, map[string]any{"chat": "Calcetto", "action": "reset"})
+	if isErr || !strings.Contains(text, "New invite link of group ") || !strings.Contains(text, "https://chat.whatsapp.com/NEW\nThe old link no longer works.") {
+		t.Fatalf("reset:\n%s", text)
+	}
+	if got := strings.Join(g.groups.callList(), "|"); got != "link reset=false|link reset=true" {
+		t.Fatalf("calls = %s", got)
+	}
+	g.groups.linkErr = fmt.Errorf("x: %w", whatsmeow.ErrGroupInviteLinkUnauthorized)
+	if text, _ := call(t, g.cs, toolGroupInvite, map[string]any{"chat": "Calcetto", "action": "reset"}); !strings.Contains(text, "Not reset: you are not an admin of group") {
+		t.Fatalf("not admin:\n%s", text)
+	}
+	g.groups.linkErr = fmt.Errorf("x: %w", whatsmeow.ErrNotInGroup)
+	if text, _ := call(t, g.cs, toolGroupInvite, map[string]any{"chat": "Calcetto", "action": "get"}); !strings.Contains(text, "No link: you are not in group") {
+		t.Fatalf("not in group:\n%s", text)
+	}
+	marcoChat := g.id(t, "c_", `SELECT chat_id FROM messages WHERE wa_id = 'A2'`)
+	if text, _ := call(t, g.cs, toolGroupInvite, map[string]any{"chat": marcoChat, "action": "get"}); !strings.Contains(text, "not a group") {
+		t.Fatalf("dm:\n%s", text)
+	}
+	g.status.set(wa.StateDisconnected, "")
+	if text, _ := call(t, g.cs, toolGroupInvite, map[string]any{"chat": "Calcetto", "action": "get"}); !strings.Contains(text, "No link: WhatsApp is disconnected") {
+		t.Fatalf("disconnected:\n%s", text)
+	}
+	if n := len(g.groups.callList()); n != 4 {
+		t.Fatalf("%d calls", n)
 	}
 }

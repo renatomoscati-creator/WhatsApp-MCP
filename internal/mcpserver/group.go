@@ -38,12 +38,14 @@ type GroupAdmin interface {
 	GetGroupRequestParticipants(ctx context.Context, jid types.JID) ([]types.GroupParticipantRequest, error)
 	UpdateGroupRequestParticipants(ctx context.Context, jid types.JID, changes []types.JID, action whatsmeow.ParticipantRequestChange) ([]types.GroupParticipant, error)
 	LeaveGroup(ctx context.Context, jid types.JID) error
+	GetGroupInviteLink(ctx context.Context, jid types.JID, reset bool) (string, error)
 }
 
 const (
 	toolGroupCreate  = "whatsapp_group_create"
 	toolGroupUpdate  = "whatsapp_group_update"
 	toolGroupMembers = "whatsapp_group_members"
+	toolGroupInvite  = "whatsapp_group_invite"
 )
 
 // Group limits, each in one place so it can change alone.
@@ -88,6 +90,14 @@ func (s *Server) addGroupTools(srv *mcp.Server) {
 		InputSchema: schemaFor[groupMembersIn](map[string][]any{"action": memberActionNames()}),
 		Annotations: groupAnnotations("Manage WhatsApp group members", true),
 	}, s.groupMembers)
+
+	addTool(srv, &mcp.Tool{
+		Name: toolGroupInvite,
+		Description: "Get a group's invite link, or reset it so the old link stops working, only when the user asks. Needs admin. " +
+			"The user can send the link to people a group tool could not add.",
+		InputSchema: schemaFor[groupInviteIn](map[string][]any{"action": {"get", "reset"}}),
+		Annotations: groupAnnotations("WhatsApp group invite link", true),
+	}, s.groupInvite)
 }
 
 // groupBlocked explains why no group change can be made now, starting with
@@ -280,17 +290,9 @@ type groupTarget struct {
 // and members, which it stores; msg starts with not ("Not changed") and
 // says why the group cannot be acted on (not a group, not a member).
 func (s *Server) groupFor(ctx context.Context, w wrapper, arg, not string) (*groupTarget, string, error) {
-	c, msg := s.resolveChat(ctx, arg)
-	if c == nil {
-		return nil, not + ": " + msg, nil
-	}
-	g := &groupTarget{chat: c, label: fmt.Sprintf("group %s (%s)", w.chatName(c), chatID(c.ID))}
-	if c.Kind != "group" {
-		return nil, fmt.Sprintf("%s: %s is a %s chat, not a group", not, chatID(c.ID), c.Kind), nil
-	}
-	var err error
-	if g.jid, err = types.ParseJID(c.JID); err != nil {
-		return nil, "", err
+	g, msg, err := s.storedGroup(ctx, w, arg, not)
+	if g == nil {
+		return nil, msg, err
 	}
 	g.info, err = s.Groups.GetGroupInfo(ctx, g.jid)
 	switch {
@@ -316,6 +318,24 @@ func (s *Server) groupFor(ctx context.Context, w wrapper, arg, not string) (*gro
 	}
 	if g.me == nil {
 		return nil, fmt.Sprintf("%s: you are not in %s (left or removed)", not, g.label), nil
+	}
+	return g, "", nil
+}
+
+// storedGroup resolves chat to a stored group without asking WhatsApp; msg
+// starts with not and says why chat is no group.
+func (s *Server) storedGroup(ctx context.Context, w wrapper, arg, not string) (*groupTarget, string, error) {
+	c, msg := s.resolveChat(ctx, arg)
+	if c == nil {
+		return nil, not + ": " + msg, nil
+	}
+	g := &groupTarget{chat: c, label: fmt.Sprintf("group %s (%s)", w.chatName(c), chatID(c.ID))}
+	if c.Kind != "group" {
+		return nil, fmt.Sprintf("%s: %s is a %s chat, not a group", not, chatID(c.ID), c.Kind), nil
+	}
+	var err error
+	if g.jid, err = types.ParseJID(c.JID); err != nil {
+		return nil, "", err
 	}
 	return g, "", nil
 }
@@ -792,6 +812,53 @@ func (s *Server) leaveGroup(ctx context.Context, g *groupTarget) (*mcp.CallToolR
 		s.logger().Warn("forget group members", "err", err)
 	}
 	return textResult(fmt.Sprintf("Left %s. Its messages stay in the archive.", g.label)), nil
+}
+
+// ---- whatsapp_group_invite ----
+
+type groupInviteIn struct {
+	Chat   string `json:"chat" jsonschema:"the group: c_N or its exact name"`
+	Action string `json:"action" jsonschema:"get the current link, or reset it: the old link stops working"`
+}
+
+func (s *Server) groupInvite(ctx context.Context, _ *mcp.CallToolRequest, in groupInviteIn) (*mcp.CallToolResult, error) {
+	if in.Action != "get" && in.Action != "reset" {
+		return errResult("action must be get or reset, got %q", in.Action)
+	}
+	reset := in.Action == "reset"
+	not := onOff(reset, "Not reset", "No link")
+	w := newWrapper(s.now())
+	g, msg, err := s.storedGroup(ctx, w, in.Chat, not)
+	if g == nil {
+		if err != nil {
+			return nil, err
+		}
+		return errResult("%s", msg)
+	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if msg := s.groupBlocked(not); msg != "" {
+		return errResult("%s", msg)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
+	defer cancel()
+	link, err := s.Groups.GetGroupInviteLink(ctx, g.jid, reset)
+	switch {
+	case errors.Is(err, whatsmeow.ErrGroupInviteLinkUnauthorized):
+		return errResult("%s: you are not an admin of %s; only admins can %s its invite link. Ask an admin for it.", not, g.label, in.Action)
+	case errors.Is(err, whatsmeow.ErrNotInGroup):
+		return errResult("%s: you are not in %s (left or removed)", not, g.label)
+	case errors.Is(err, whatsmeow.ErrGroupNotFound):
+		return errResult("%s: %s no longer exists", not, g.label)
+	case reset && timedOut(err):
+		return errResult("WhatsApp did not answer in time: the link of %s may have been reset. Call again with action get to see the current one.", g.label)
+	case err != nil:
+		return errResult("%s: %s: %s", not, g.label, groupCallProblem(err, ""))
+	}
+	if reset {
+		return textResult(fmt.Sprintf("New invite link of %s: %s\nThe old link no longer works.", g.label, link)), nil
+	}
+	return textResult(fmt.Sprintf("Invite link of %s: %s\nAnyone with it can join: share it only with people the user names.", g.label, link)), nil
 }
 
 // ---- whatsapp_group_create ----

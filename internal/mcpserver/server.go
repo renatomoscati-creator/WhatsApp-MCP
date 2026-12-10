@@ -70,7 +70,8 @@ type Server struct {
 
 	sendMu   sync.Mutex  // one send at a time: idempotency keys stay exact
 	closing  atomic.Bool // the daemon is stopping: new sends are refused (Drain)
-	gapCache gapCache
+	gapCache  gapCache
+	gateCache gateCache // refuseUngated's last look at the Claude Code settings
 }
 
 // Instructions are sent to the client at initialize. Keep under 2,048 characters.
@@ -94,7 +95,7 @@ func (s *Server) NewMCP() *mcp.Server {
 		Logger:       logx.Quiet(s.Log), // per-request SDK chatter at debug
 	})
 	// updateLine is outermost: it also sees the answer to a panic.
-	srv.AddReceivingMiddleware(s.updateLine, s.recoverPanics)
+	srv.AddReceivingMiddleware(s.updateLine, s.recoverPanics, s.refuseUngated)
 	s.addTools(srv)
 	return srv
 }

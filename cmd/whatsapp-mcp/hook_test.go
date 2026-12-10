@@ -14,7 +14,6 @@ import (
 	"github.com/vukappa4/whatsapp-mcp/internal/claudecode"
 	"github.com/vukappa4/whatsapp-mcp/internal/config"
 	"github.com/vukappa4/whatsapp-mcp/internal/desktop"
-	"github.com/vukappa4/whatsapp-mcp/internal/hooks"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 )
 
@@ -132,14 +131,9 @@ func TestHookSubcommandsEndToEnd(t *testing.T) {
 	if out, _ := run("pre-tool", acting); !strings.Contains(reason(out), "Confirm this whatsapp_group_create call.") {
 		t.Fatalf("pre-tool on an acting tool: %q", out)
 	}
-	// The daemon's probe accepts this binary, and refuses one that prints
-	// nothing (this test binary, sleeping 1 ms), as an older gate does.
-	if err := hooks.ProbeGate(bin); err != nil {
-		t.Fatalf("probe of this gate: %v", err)
-	}
-	t.Setenv("WHATSAPP_MCP_TEST_SLEEP", "1ms")
-	if err := hooks.ProbeGate(os.Args[0]); err == nil || !strings.Contains(err.Error(), "lets a tool it does not know pass") {
-		t.Fatalf("probe of a silent program: %v", err)
+	// It leaves the receipt prod's daemon consumes to run the call.
+	if receipts, _ := os.ReadDir(filepath.Join(prod, "gate-receipts")); len(receipts) != 1 {
+		t.Fatalf("receipts after the ask: %v", receipts)
 	}
 	// A misregistered gate blocks instead of passing.
 	if _, code := run("pre-toll", pre); code != 2 {

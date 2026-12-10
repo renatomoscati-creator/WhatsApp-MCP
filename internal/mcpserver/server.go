@@ -70,14 +70,10 @@ type Server struct {
 	ClaudeDir string
 	// Updates names a newer release at the top of every result; nil: never.
 	Updates UpdateSource
-	// ProbeGate checks that a hook program gates a tool it does not know;
-	// nil: hooks.ProbeGate.
-	ProbeGate func(exe string) error
 
-	sendMu    sync.Mutex  // one send at a time: idempotency keys stay exact
-	closing   atomic.Bool // the daemon is stopping: new sends are refused (Drain)
-	gapCache  gapCache
-	gateCache gateCache // refuseUngated's last look at the Claude Code settings
+	sendMu   sync.Mutex  // one send at a time: idempotency keys stay exact
+	closing  atomic.Bool // the daemon is stopping: new sends are refused (Drain)
+	gapCache gapCache
 }
 
 // Instructions are sent to the client at initialize. Keep under 2,048 characters.
@@ -101,7 +97,7 @@ func (s *Server) NewMCP() *mcp.Server {
 		Logger:       logx.Quiet(s.Log), // per-request SDK chatter at debug
 	})
 	// updateLine is outermost: it also sees the answer to a panic.
-	srv.AddReceivingMiddleware(s.updateLine, s.recoverPanics, s.refuseUngated)
+	srv.AddReceivingMiddleware(s.updateLine, s.recoverPanics, s.requireReceipt)
 	s.addTools(srv)
 	return srv
 }

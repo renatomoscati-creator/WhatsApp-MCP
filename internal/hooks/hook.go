@@ -294,7 +294,8 @@ type PreToolEnv struct {
 // present it answers "allow" for a text message an approved task sends to
 // an approved chat and "deny" for everything else (see decide). It also
 // answers "allow" for revoking an autosend approval, and "deny" for an
-// autosend approval it cannot show the user.
+// autosend approval it cannot show the user. A call that needs a receipt
+// (NeedsReceipt) and is not denied leaves one for the daemon.
 func PreTool(stdin io.Reader, stdout io.Writer, env PreToolEnv) error {
 	var in toolInput
 	_, err := decodeInput(stdin, &in)
@@ -302,6 +303,9 @@ func PreTool(stdin io.Reader, stdout io.Writer, env PreToolEnv) error {
 		return nil
 	}
 	d := decide(in, err, env)
+	if err == nil && d.kind != deny {
+		leaveReceipt(in, env)
+	}
 	if d.kind == "" {
 		return nil
 	}
@@ -310,6 +314,22 @@ func PreTool(stdin io.Reader, stdout io.Writer, env PreToolEnv) error {
 	out.HookSpecificOutput.PermissionDecision = d.kind
 	out.HookSpecificOutput.PermissionDecisionReason = d.reason
 	return json.NewEncoder(stdout).Encode(out)
+}
+
+// leaveReceipt writes the call's receipt into the data folder of the
+// profile its server maps to (ProfileOf), when the call needs one and that
+// profile exists. A receipt that cannot be written is no receipt: the
+// daemon then refuses the call.
+func leaveReceipt(in toolInput, env PreToolEnv) {
+	server, tool, _ := gatedTool(in.ToolName)
+	if env.AppDir == "" || !NeedsReceipt(tool) {
+		return
+	}
+	dataDir := filepath.Join(env.AppDir, ProfileOf(server))
+	if fi, err := os.Stat(dataDir); err != nil || !fi.IsDir() {
+		return
+	}
+	_ = WriteReceipt(dataDir, tool, in.ToolInput, env.Now)
 }
 
 // toolArgs are the arguments the gate reads from any gated tool.

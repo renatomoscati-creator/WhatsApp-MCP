@@ -27,6 +27,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/vukappa4/whatsapp-mcp/internal/hooks"
 	"github.com/vukappa4/whatsapp-mcp/internal/media"
 	"github.com/vukappa4/whatsapp-mcp/internal/outgoing"
 	"github.com/vukappa4/whatsapp-mcp/internal/people"
@@ -203,6 +204,7 @@ func newSendEnvWith(t *testing.T, configure func(*sendEnv)) *sendEnv {
 	hs := httptest.NewServer(s.Handler(token, 8766))
 	t.Cleanup(hs.Close)
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	client.AddSendingMiddleware(gateReceipts(t, s))
 	cs, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
 		Endpoint: hs.URL + "/mcp", HTTPClient: &http.Client{Transport: bearer{http.DefaultTransport}},
 	}, nil)
@@ -212,6 +214,26 @@ func newSendEnvWith(t *testing.T, configure func(*sendEnv)) *sendEnv {
 	t.Cleanup(func() { cs.Close() })
 	e.cs = cs
 	return e
+}
+
+// gateReceipts makes the client stand in for Claude Code running the
+// current send gate with a person present: before every call that needs a
+// receipt it leaves one, as the gate does when it asks.
+func gateReceipts(t *testing.T, s *Server) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if p, ok := req.GetParams().(*mcp.CallToolParams); ok && method == "tools/call" && hooks.NeedsReceipt(p.Name) {
+				args, err := json.Marshal(p.Arguments)
+				if err == nil {
+					err = hooks.WriteReceipt(s.DataDir, p.Name, args, s.now())
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			return next(ctx, method, req)
+		}
+	}
 }
 
 func (e *sendEnv) one(t *testing.T, q string, args ...any) string {

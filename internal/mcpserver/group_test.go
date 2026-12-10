@@ -18,8 +18,6 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 
-	"github.com/vukappa4/whatsapp-mcp/internal/claudecode"
-	"github.com/vukappa4/whatsapp-mcp/internal/config"
 	"github.com/vukappa4/whatsapp-mcp/internal/people"
 	"github.com/vukappa4/whatsapp-mcp/internal/wa"
 )
@@ -233,7 +231,7 @@ func (f *fakeGroupAdmin) callList() []string {
 }
 
 // groupEnv is a send environment with the group API faked, a clock the test
-// moves, and Claude Code settings that run the current gate.
+// moves; its client leaves the gate's receipts (gateReceipts).
 type groupEnv struct {
 	*sendEnv
 	groups *fakeGroupAdmin
@@ -246,14 +244,6 @@ func newGroupEnv(t *testing.T) *groupEnv {
 	g.sendEnv = newSendEnvWith(t, func(e *sendEnv) {
 		e.srv.Groups = g.groups
 		e.srv.Now = func() time.Time { return g.clock }
-		dir := filepath.Join(t.TempDir(), ".claude")
-		if err := claudecode.Register(filepath.Join(dir, "settings.json"), `C:\x\whatsapp-mcp.exe`, "whatsapp-dev"); err != nil {
-			t.Fatal(err)
-		}
-		if err := config.RecordClaudeDir(e.srv.DataDir, dir); err != nil {
-			t.Fatal(err)
-		}
-		e.srv.ProbeGate = func(string) error { return nil }
 	})
 	// Both Marcos are people this account has written to.
 	g.wrote(t, "A2", true)

@@ -453,8 +453,8 @@ func TestGateProblem(t *testing.T) {
 	if err := Register(file, exe, "whatsapp"); err != nil {
 		t.Fatal(err)
 	}
-	if got, why := Gate(file); why != "" || got != filepath.ToSlash(exe) {
-		t.Fatalf("fresh registration: %q %q", got, why)
+	if why := GateProblem(file); why != "" {
+		t.Fatalf("fresh registration: %q", why)
 	}
 	b, _ := os.ReadFile(file)
 	for name, edit := range map[string][2]string{

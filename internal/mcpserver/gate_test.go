@@ -2,28 +2,26 @@ package mcpserver
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/vukappa4/whatsapp-mcp/internal/claudecode"
-	"github.com/vukappa4/whatsapp-mcp/internal/config"
 	"github.com/vukappa4/whatsapp-mcp/internal/hooks"
 )
 
 // Every tool is either a read tool, read-only and allowed by name
 // (hooks.ReadTools), which the gate lets pass, or a tool that acts, which
-// the gate checks. The current matcher reaches every tool. A settings file
-// setup-claude has not rewritten carries the first release's matcher: an
-// acting tool outside its range runs only once every recorded settings
-// file carries the current gate (TestStaleGateRefusesNewActingTools).
+// the gate checks. The current matcher reaches every tool. Settings an
+// install has not rewritten carry the first release's matcher: an acting
+// tool outside its range runs only with a gate receipt.
 func TestEveryActingToolIsGatedByEveryMatcher(t *testing.T) {
 	e := newSendEnv(t)
 	tools, err := e.cs.ListTools(context.Background(), nil)
@@ -31,6 +29,7 @@ func TestEveryActingToolIsGatedByEveryMatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := regexp.MustCompile(`^(?:` + hooks.PreToolMatcher + `)$`)
+	first := regexp.MustCompile(`^(?:` + hooks.FirstPreToolMatcher + `)$`)
 	for _, tl := range tools.Tools {
 		read := tl.Annotations != nil && tl.Annotations.ReadOnlyHint
 		if allowed := slices.Contains(hooks.ReadTools, tl.Name); allowed != read {
@@ -44,41 +43,42 @@ func TestEveryActingToolIsGatedByEveryMatcher(t *testing.T) {
 			if gated := hooks.Gates(name); gated == read {
 				t.Errorf("%s: read-only %v but gated %v", name, read, gated)
 			}
-			if !read && !firstMatcher.MatchString(name) && !needsCurrentGate(tl.Name) {
-				t.Errorf("%s: acts outside the first matcher's range without the daemon's check", name)
+			if inFirst, receipt := first.MatchString(name), hooks.NeedsReceipt(tl.Name); !read && inFirst == receipt {
+				t.Errorf("%s: in the first matcher's range %v, needs a receipt %v", name, inFirst, receipt)
 			}
-		}
-	}
-	for tool, want := range map[string]bool{
-		"whatsapp_send_message": false, "whatsapp_request_history": false, "whatsapp_send_anything": false,
-		"whatsapp_read_chat": false, "whatsapp_group_create": true, "whatsapp_anything_new": true,
-	} {
-		if got := needsCurrentGate(tool); got != want {
-			t.Errorf("needsCurrentGate(%s) = %v", tool, got)
 		}
 	}
 }
 
-// A tool only the current gate reaches runs only while every Claude config
-// folder setup-claude recorded registers that gate. Tools the first
-// release's matcher reaches run either way.
-func TestStaleGateRefusesNewActingTools(t *testing.T) {
-	var probeErr error
-	probes := 0
-	s := &Server{Profile: "dev", DataDir: filepath.Join(t.TempDir(), "dev"), Version: "test",
-		ProbeGate: func(exe string) error {
-			probes++
-			if exe != `C:/x/whatsapp-mcp.exe` {
-				t.Errorf("probed %s", exe)
-			}
-			return probeErr
-		}}
-	srv := s.NewMCP()
-	ran := map[string]int{}
-	for _, name := range []string{"whatsapp_group_create", "whatsapp_send_fake"} {
-		addTool(srv, &mcp.Tool{Name: name, InputSchema: schemaFor[struct{}](nil), Annotations: sendAnnotations(name)},
-			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, error) {
-				ran[name]++
+// receiptEnv serves a fake acting tool only the current gate reaches and a
+// fake send tool every gate reaches, counting their runs.
+type receiptEnv struct {
+	s   *Server
+	cs  *mcp.ClientSession
+	mu  sync.Mutex
+	ran map[string]int
+	now time.Time
+}
+
+func newReceiptEnv(t *testing.T) *receiptEnv {
+	t.Helper()
+	e := &receiptEnv{ran: map[string]int{}, now: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)}
+	e.s = &Server{Profile: "dev", DataDir: filepath.Join(t.TempDir(), "dev"), Version: "test", Now: func() time.Time { return e.now }}
+	if err := os.MkdirAll(e.s.DataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv := e.s.NewMCP()
+	type groupArgs struct {
+		Name         string   `json:"name"`
+		Participants []string `json:"participants,omitempty"`
+		Limit        float64  `json:"limit,omitempty"`
+	}
+	for _, name := range []string{"whatsapp_group_fake", "whatsapp_send_fake"} {
+		addTool(srv, &mcp.Tool{Name: name, InputSchema: schemaFor[groupArgs](nil), Annotations: sendAnnotations(name)},
+			func(context.Context, *mcp.CallToolRequest, groupArgs) (*mcp.CallToolResult, error) {
+				e.mu.Lock()
+				e.ran[name]++
+				e.mu.Unlock()
 				return textResult("done"), nil
 			})
 	}
@@ -88,102 +88,121 @@ func TestStaleGateRefusesNewActingTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(context.Background(), ct, nil)
+	e.cs, err = mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(context.Background(), ct, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cs.Close() })
-	call := func(name string) string {
-		t.Helper()
-		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: map[string]any{}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		text := res.Content[0].(*mcp.TextContent).Text
-		if res.IsError != (text != "done") {
-			t.Fatalf("%s: IsError %v with %q", name, res.IsError, text)
-		}
-		return text
-	}
-	refusedFix := func(why, fix string) {
-		t.Helper()
-		r := call("whatsapp_group_create")
-		if !strings.Contains(r, "whatsapp_group_create refused: the WhatsApp send gate would not check it, because "+why) ||
-			!strings.Contains(r, fix) {
-			t.Fatalf("want refused because %q with %q, got %q", why, fix, r)
-		}
-	}
-	refused := func(why string) {
-		t.Helper()
-		refusedFix(why, "`whatsapp-mcp setup-claude --profile dev`")
-	}
-	allowed := func() {
-		t.Helper()
-		if r := call("whatsapp_group_create"); r != "done" {
-			t.Fatalf("refused with the current gate: %q", r)
-		}
-	}
+	t.Cleanup(func() { e.cs.Close() })
+	return e
+}
 
-	refused("setup-claude has recorded no Claude config folder for this profile")
-	if call("whatsapp_send_fake") != "done" {
-		t.Fatal("a tool the first matcher reaches was refused")
+// call runs the tool and reports whether it ran, failing on any answer but
+// the tool's own or the refusal.
+func (e *receiptEnv) call(t *testing.T, name string, args map[string]any) bool {
+	t.Helper()
+	text, isErr := call(t, e.cs, name, args)
+	switch {
+	case !isErr && text == "done":
+		return true
+	case isErr && text == name+" refused: the WhatsApp send gate did not check this call. Tell the user to run `whatsapp-mcp update` and "+
+		"`whatsapp-mcp setup-claude --profile dev` in this Claude config folder, then restart Claude Code.":
+		return false
 	}
+	t.Fatalf("%s: %v %q", name, isErr, text)
+	return false
+}
 
-	dir := filepath.Join(t.TempDir(), ".claude")
-	file := filepath.Join(dir, "settings.json")
-	if err := claudecode.Register(file, `C:\x\whatsapp-mcp.exe`, "whatsapp-dev"); err != nil {
+// leave writes the receipt the gate leaves for a call whose arguments
+// Claude Code spells as raw.
+func (e *receiptEnv) leave(t *testing.T, name, raw string, at time.Time) {
+	t.Helper()
+	if err := hooks.WriteReceipt(e.s.DataDir, name, []byte(raw), at); err != nil {
 		t.Fatal(err)
 	}
-	fresh, _ := os.ReadFile(file)
-	stale := strings.Replace(string(fresh), hooks.PreToolMatcher, hooks.FirstPreToolMatcher, 1)
-	writes := 0
-	write := func(b string) {
-		t.Helper()
-		if err := os.WriteFile(file, []byte(b), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		// A new modification time for every write, whatever the clock's tick.
-		writes++
-		at := time.Now().Add(time.Duration(writes) * time.Minute)
-		if err := os.Chtimes(file, at, at); err != nil {
-			t.Fatal(err)
+}
+
+// A tool only the current gate reaches runs by consuming a receipt for the
+// very same call, written within hooks.ReceiptTTL; tools every gate
+// reaches run without one.
+func TestActingToolsNeedAReceipt(t *testing.T) {
+	e := newReceiptEnv(t)
+	args := map[string]any{"name": "Cena", "participants": []string{"p_1", "p_2"}, "limit": 3}
+	// Claude Code's spelling: other key order, spacing, number form, escapes.
+	raw := "{ \"participants\": [\"p_1\", \"p_2\"], \"limit\": 3.0, \"name\": \"\\u0043ena\" }"
+	if e.call(t, "whatsapp_group_fake", args) {
+		t.Fatal("ran without a receipt")
+	}
+	if !e.call(t, "whatsapp_send_fake", args) {
+		t.Fatal("a tool every gate reaches was refused")
+	}
+	e.leave(t, "whatsapp_group_fake", raw, e.now)
+	if e.call(t, "whatsapp_group_fake", map[string]any{"name": "Cena", "participants": []string{"p_1"}, "limit": 3}) {
+		t.Fatal("ran with the receipt of other arguments")
+	}
+	if e.call(t, "whatsapp_send_fake", args); !e.call(t, "whatsapp_group_fake", args) {
+		t.Fatal("refused with a matching receipt")
+	}
+	if e.call(t, "whatsapp_group_fake", args) {
+		t.Fatal("one receipt ran two calls")
+	}
+	e.leave(t, "whatsapp_group_fake", raw, e.now.Add(-hooks.ReceiptTTL-time.Second))
+	if e.call(t, "whatsapp_group_fake", args) {
+		t.Fatal("ran with an expired receipt")
+	}
+	e.leave(t, "whatsapp_group_fake", raw, e.now.Add(-hooks.ReceiptTTL+time.Minute))
+	if !e.call(t, "whatsapp_group_fake", args) {
+		t.Fatal("refused a receipt a person took 14 minutes to confirm")
+	}
+
+	// Two identical calls at once, with a receipt each, both run; a third
+	// does not.
+	e.leave(t, "whatsapp_group_fake", raw, e.now)
+	e.leave(t, "whatsapp_group_fake", raw, e.now)
+	var wg sync.WaitGroup
+	results := make(chan bool, 3)
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := e.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "whatsapp_group_fake", Arguments: args})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			results <- !res.IsError
+		}()
+	}
+	wg.Wait()
+	close(results)
+	ran := 0
+	for ok := range results {
+		if ok {
+			ran++
 		}
 	}
-	write(stale)
-	if err := config.RecordClaudeDir(s.DataDir, dir); err != nil {
+	if ran != 2 {
+		t.Fatalf("%d of three identical calls ran on two receipts", ran)
+	}
+	if e.ran["whatsapp_group_fake"] != 4 || e.ran["whatsapp_send_fake"] != 2 {
+		t.Fatalf("runs: %v", e.ran)
+	}
+}
+
+// The receipt the real hook leaves, from the JSON Claude Code sends it,
+// runs the call the MCP client then makes.
+func TestHookReceiptRunsTheCall(t *testing.T) {
+	e := newReceiptEnv(t)
+	root := filepath.Dir(e.s.DataDir)
+	in, _ := json.Marshal(map[string]any{"session_id": "s1", "hook_event_name": "PreToolUse", "permission_mode": "default",
+		"tool_name": "mcp__whatsapp-dev__whatsapp_group_fake", "tool_input": json.RawMessage(`{"limit": 2e0, "name": "Cena \u00e8"}`)})
+	var out strings.Builder
+	if err := hooks.PreTool(strings.NewReader(string(in)), &out, hooks.PreToolEnv{Dir: filepath.Join(root, "hooks"), Now: e.now, AppDir: root}); err != nil {
 		t.Fatal(err)
 	}
-	refused(file + " registers an older send gate")
-	write(string(fresh))
-	allowed()
-	write(stale)
-	refused(file + " registers an older send gate")
-	write(string(fresh))
-	allowed()
-
-	// Calls while nothing changed probe the hook program once.
-	before := probes
-	allowed()
-	allowed()
-	if probes != before {
-		t.Fatalf("probed %d times with nothing changed", probes-before)
+	if !strings.Contains(out.String(), `"permissionDecision":"ask"`) {
+		t.Fatalf("hook: %s", out.String())
 	}
-	// Current settings that run an older hook program.
-	probeErr = errors.New("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass")
-	write(stale)
-	write(string(fresh))
-	refusedFix("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass", "Tell the user to update that profile")
-	probeErr = nil
-	write(stale)
-	write(string(fresh))
-	allowed()
-
-	gone := filepath.Join(t.TempDir(), ".claude-work")
-	if err := config.RecordClaudeDir(s.DataDir, gone); err != nil {
-		t.Fatal(err)
-	}
-	refused(filepath.Join(gone, "settings.json") + " does not exist")
-	if ran["whatsapp_group_create"] != 5 || ran["whatsapp_send_fake"] != 1 {
-		t.Fatalf("runs: %v", ran)
+	if !e.call(t, "whatsapp_group_fake", map[string]any{"name": "Cena è", "limit": 2}) {
+		t.Fatal("the hook's receipt did not run the call")
 	}
 }

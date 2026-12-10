@@ -105,13 +105,17 @@ func TestStaleGateRefusesNewActingTools(t *testing.T) {
 		}
 		return text
 	}
-	refused := func(why string) {
+	refusedFix := func(why, fix string) {
 		t.Helper()
 		r := call("whatsapp_group_create")
 		if !strings.Contains(r, "whatsapp_group_create refused: the WhatsApp send gate would not check it, because "+why) ||
-			!strings.Contains(r, "`whatsapp-mcp setup-claude --profile dev`") {
-			t.Fatalf("want refused because %q, got %q", why, r)
+			!strings.Contains(r, fix) {
+			t.Fatalf("want refused because %q with %q, got %q", why, fix, r)
 		}
+	}
+	refused := func(why string) {
+		t.Helper()
+		refusedFix(why, "`whatsapp-mcp setup-claude --profile dev`")
 	}
 	allowed := func() {
 		t.Helper()
@@ -168,7 +172,7 @@ func TestStaleGateRefusesNewActingTools(t *testing.T) {
 	probeErr = errors.New("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass")
 	write(stale)
 	write(string(fresh))
-	refused("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass")
+	refusedFix("the hook program C:/x/whatsapp-mcp.exe lets a tool it does not know pass", "Tell the user to update that profile")
 	probeErr = nil
 	write(stale)
 	write(string(fresh))

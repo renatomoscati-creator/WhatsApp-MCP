@@ -390,6 +390,30 @@ func fillFixture(ctx context.Context, db *store.DB, mediaRoot string) error {
 			return err
 		}
 	}
+	// Member lists as WhatsApp gives them: me (admin in every third group),
+	// the members by LID when they have one, the first of them an admin.
+	groupN := 0
+	for _, c := range chats {
+		if c.jid.Server != types.GroupServer {
+			continue
+		}
+		id, err := store.ChatIDByJID(ctx, db, c.jid.String())
+		if err != nil {
+			return err
+		}
+		ms := []store.GroupMember{{JID: fxMe.String(), Admin: groupN%3 == 0}}
+		groupN++
+		for k, i := range c.members {
+			m := store.GroupMember{JID: ps[i].pn.String(), Admin: k == 0}
+			if !ps[i].lid.IsEmpty() {
+				m.JID, m.PhoneJID = ps[i].lid.String(), ps[i].pn.String()
+			}
+			ms = append(ms, m)
+		}
+		if err := store.ReplaceGroupMembers(ctx, db, id, ms, fxNow.Unix()); err != nil {
+			return err
+		}
+	}
 	if _, err := db.Exec(`UPDATE chats SET unread_count = (id * 7) % 23 WHERE id % 5 = 0`); err != nil {
 		return err
 	}

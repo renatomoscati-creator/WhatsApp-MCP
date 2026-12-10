@@ -6,7 +6,7 @@ Ask Claude things like "what did Marco say about Friday?", "summarize the family
 
 ## What it does
 
-- **Reads everything you see in the app**: chats, groups, people, replies, edits, reactions, photos, documents, and voice notes as text (transcribed on your computer).
+- **Reads everything you see in the app**: chats, groups and their members, people, replies, edits, reactions, photos, documents, and voice notes as text (transcribed on your computer).
 - **Searches** messages, people and chats across your whole history, including the history the phone sends when you link it.
 - **Sends messages and files only when you ask.** A Claude Code hook checks every send against your own last message: it passes silently only when you asked to send to that person, otherwise Claude Code asks you to confirm. Text Claude reads in a message cannot authorize a send by itself. The one exception: a Claude Desktop scheduled task you approve sends text messages to the chats you approved for it ([Scheduled follow-ups](#scheduled-follow-ups)).
 - **Always says how fresh the data is**: every answer starts with the connection state, so stale data is never shown as current.

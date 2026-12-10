@@ -254,7 +254,7 @@ func (in *Ingestor) LiveGroupInfo(ctx context.Context, v *events.GroupInfo) erro
 }
 
 // groupEvent turns a group change into system messages and refreshes the
-// group's name and description.
+// group's name, description and member list.
 func (in *Ingestor) groupEvent(ctx context.Context, tx *sql.Tx, g GroupEvent, key string) error {
 	jid := parseJIDOrEmpty(g.JID)
 	if jid.Server != types.GroupServer {
@@ -309,7 +309,8 @@ func (in *Ingestor) groupEvent(ctx context.Context, tx *sql.Tx, g GroupEvent, ke
 			return err
 		}
 	}
-	return nil
+	return store.ApplyGroupDelta(ctx, tx, chat.id, store.GroupDelta{At: at.Unix(), Join: userJIDs(g.Join), Leave: userJIDs(g.Leave),
+		Promote: userJIDs(g.Promote), Demote: userJIDs(g.Demote)}, in.selfJIDs())
 }
 
 // replayKinds are the raw event kinds the ingestor can apply by itself.

@@ -3,12 +3,15 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.mau.fi/whatsmeow/types"
 
+	"github.com/vukappa4/whatsapp-mcp/internal/people"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 )
 
@@ -300,12 +303,24 @@ func (s *Server) readChat(ctx context.Context, _ *mcp.CallToolRequest, in readCh
 		return nil, err
 	}
 
-	// The chat's title is the first line of the block; without messages there
-	// is no block, and the header names it.
+	// The chat's title is the first line of the block, then a group's
+	// description and members; without messages and without those there is
+	// no block, and the header names the chat.
+	head := []string{"Title: " + w.inner().chatName(chat)}
+	listed := map[int64]bool{}
+	if chat.Kind == "group" {
+		g, err := store.GroupDetailsOf(ctx, s.DB, chat.ID)
+		if err != nil {
+			return nil, err
+		}
+		var rows []string
+		rows, listed = w.inner().groupRows(g, s.myJIDs(), full)
+		head = append(head, rows...)
+	}
 	var b strings.Builder
 	b.WriteString(fresh + "\n")
 	b.WriteString("Chat " + chatID(chat.ID))
-	if len(msgs) == 0 {
+	if len(msgs) == 0 && len(head) == 1 {
 		b.WriteString(": " + w.chatName(chat))
 	}
 	fmt.Fprintf(&b, " (%s)", chat.Kind)
@@ -316,6 +331,9 @@ func (s *Server) readChat(ctx context.Context, _ *mcp.CallToolRequest, in readCh
 		b.WriteString("\nNo messages in this range.")
 		if q.After != 0 || q.Before != 0 {
 			b.WriteString(" Widen after/before or drop them to see the latest messages.")
+		}
+		if len(head) > 1 {
+			b.WriteString("\n" + w.block(head))
 		}
 		return textResult(b.String()), nil
 	}
@@ -329,9 +347,9 @@ func (s *Server) readChat(ctx context.Context, _ *mcp.CallToolRequest, in readCh
 
 	day := ""
 	rows := make([]string, 0, len(msgs)+10)
-	rows = append(rows, "Title: "+w.inner().chatName(chat))
+	rows = append(rows, head...)
 	if chat.Kind != "dm" {
-		if sp := w.inner().participants(msgs); sp != "" {
+		if sp := w.inner().participants(msgs, listed); sp != "" {
 			rows = append(rows, sp)
 		}
 	}
@@ -350,13 +368,13 @@ func (s *Server) readChat(ctx context.Context, _ *mcp.CallToolRequest, in readCh
 }
 
 // participants lists the people speaking in a group window once, so message
-// lines can use bare names: the first line of the block.
-func (w wrapper) participants(msgs []store.MessageRow) string {
+// lines can use bare names, leaving out the persons the members line listed.
+func (w wrapper) participants(msgs []store.MessageRow, listed map[int64]bool) string {
 	seen := map[int64]bool{}
 	var parts []string
 	for i := range msgs {
 		p := msgs[i].Sender
-		if p == nil || p.IsMe || seen[p.ID] {
+		if p == nil || p.IsMe || seen[p.ID] || listed[p.ID] {
 			continue
 		}
 		seen[p.ID] = true
@@ -366,6 +384,103 @@ func (w wrapper) participants(msgs []store.MessageRow) string {
 		return ""
 	}
 	return "Speakers: " + strings.Join(parts, "; ")
+}
+
+// Group header caps: the description's runes and the members listed, in
+// concise and in detailed mode.
+const (
+	maxDescriptionConcise = 300
+	maxMembersConcise     = 30
+	maxMembersDetailed    = 300
+)
+
+// myJIDs are the account's phone JID and LID.
+func (s *Server) myJIDs() []string {
+	st := s.WA.Status()
+	var out []string
+	for _, j := range []types.JID{st.AccountPN, st.AccountLID} {
+		if !j.IsEmpty() {
+			out = append(out, j.ToNonAD().String())
+		}
+	}
+	return out
+}
+
+// groupRows renders a group's description and members, admins first:
+// "Members (12, you admin): admins me, p_3 Marco Rossi (+39 333 111 1111);
+// others p_4 ..., +39 333 999 9999, 2 more". It returns the persons listed.
+// No member list is known for a group this account is not in.
+func (w wrapper) groupRows(g store.GroupDetails, mine []string, full bool) ([]string, map[int64]bool) {
+	var rows []string
+	if g.Description != "" {
+		d := g.Description
+		if !full {
+			d = clip(d, maxDescriptionConcise)
+		}
+		rows = append(rows, "Description: "+w.wrap(d))
+	}
+	listed := map[int64]bool{}
+	if g.MembersAt == 0 {
+		return rows, listed
+	}
+	limit := maxMembersConcise
+	if full {
+		limit = maxMembersDetailed
+	}
+	var admins, others []string
+	iAdmin, unknown := false, 0
+	for _, m := range g.Members {
+		var label string
+		switch {
+		case slices.Contains(mine, m.JID) || m.Person != nil && m.Person.IsMe:
+			label, iAdmin = "me", m.Admin
+		case m.Person != nil:
+			label = personID(m.Person.ID) + " " + w.label(m.Person)
+		default:
+			phone := m.PhoneJID
+			if phone == "" && strings.HasSuffix(m.JID, "@"+types.DefaultUserServer) {
+				phone = m.JID
+			}
+			if phone == "" {
+				unknown++
+				continue
+			}
+			label = people.FormatPhone("+" + strings.SplitN(phone, "@", 2)[0])
+		}
+		if len(admins)+len(others) >= limit {
+			unknown++
+			continue
+		}
+		if m.Person != nil {
+			listed[m.Person.ID] = true
+		}
+		if m.Admin {
+			admins = append(admins, label)
+		} else {
+			others = append(others, label)
+		}
+	}
+	line := fmt.Sprintf("Members (%d", len(g.Members))
+	if iAdmin {
+		line += ", you admin"
+	}
+	line += "):"
+	if len(admins) > 0 {
+		line += " admins " + strings.Join(admins, ", ") + ";"
+	}
+	if len(others) > 0 {
+		line += " " + strings.Join(others, ", ")
+	}
+	if unknown > 0 {
+		if len(others) > 0 {
+			line += ","
+		}
+		line += fmt.Sprintf(" %d more", unknown)
+		if !full && len(g.Members) > limit {
+			line += " (detailed lists more)"
+		}
+	}
+	return append(rows, strings.TrimSuffix(line, ";")), listed
 }
 
 // shown is what a line shows of a message's text and transcript, with the

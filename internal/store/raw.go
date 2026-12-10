@@ -225,7 +225,7 @@ func ResetDerived(ctx context.Context, e Execer) error {
 		return err
 	}
 	for _, q := range []string{
-		`DELETE FROM reactions`, `DELETE FROM messages`, `DELETE FROM chats`,
+		`DELETE FROM reactions`, `DELETE FROM messages`, `DELETE FROM group_members`, `DELETE FROM chats`,
 		`DELETE FROM jids`, `DELETE FROM number_links`, `DELETE FROM persons`, `DELETE FROM identity_notes`,
 		`DELETE FROM messages_fts`, `DELETE FROM pending_mutations`,
 		`DELETE FROM sync_state WHERE key IN ('last_event_at', 'history_sync_at', 'history_sync_state')`,

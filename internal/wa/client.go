@@ -432,14 +432,8 @@ func (c *Client) handle(evt any) (ok bool) {
 		}
 	case *events.JoinedGroup:
 		c.update("joined group", func(tx *sql.Tx) error {
-			id, err := store.EnsureChat(ctx, tx, v.JID.String(), "group")
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE chats SET description = ? WHERE id = ? AND ? != ''`, v.GroupInfo.Topic, id, v.GroupInfo.Topic); err != nil {
-				return err
-			}
-			return store.SetChatName(ctx, tx, id, v.GroupInfo.Name)
+			_, err := StoreGroupInfo(ctx, tx, &v.GroupInfo, time.Now())
+			return err
 		})
 	case *events.Archive, *events.Pin, *events.Mute, *events.MarkChatAsRead, *events.Receipt:
 		if r, ok := v.(*events.Receipt); ok && r.IsFromMe && r.Sender.Device == 0 {

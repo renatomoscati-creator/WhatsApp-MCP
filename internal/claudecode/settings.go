@@ -12,18 +12,13 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/vukappa4/whatsapp-mcp/internal/hooks"
 )
-
-// ReadTools are the tools that never send: they are allowed without a prompt.
-var ReadTools = []string{
-	"whatsapp_status", "whatsapp_list_chats", "whatsapp_read_chat",
-	"whatsapp_search_people", "whatsapp_search_messages", "whatsapp_get_media",
-}
 
 // PromptTimeout is the timeout, in seconds, of the UserPromptSubmit hook.
 const PromptTimeout = 10
@@ -47,10 +42,11 @@ func ConfigDir() (string, error) {
 	return filepath.Join(home, ".claude"), nil
 }
 
-// allowRules are the permission rules allowing server's read tools.
+// allowRules are the permission rules allowing server's read tools
+// (hooks.ReadTools).
 func allowRules(server string) []string {
-	out := make([]string, len(ReadTools))
-	for i, t := range ReadTools {
+	out := make([]string, len(hooks.ReadTools))
+	for i, t := range hooks.ReadTools {
 		out[i] = "mcp__" + server + "__" + t
 	}
 	return out
@@ -242,6 +238,56 @@ func Check(file, exe, server string) ([]string, error) {
 	return drift, nil
 }
 
+// GateProblem says why the settings file at file does not run the current
+// send gate on every tool PreToolMatcher reaches: no file, no whatsapp-mcp
+// PreToolUse hook running "hook pre-tool" with "onFailure": "block" under
+// PreToolMatcher (an earlier matcher reaches fewer tools). "" when it does.
+// It only reads.
+func GateProblem(file string) string {
+	b, err := os.ReadFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return file + " does not exist"
+	}
+	if err != nil {
+		return "cannot read " + file + ": " + err.Error()
+	}
+	root, err := parseObject(b)
+	if err != nil {
+		return file + " is not valid JSON"
+	}
+	hs, _ := root.vals["hooks"].(*object)
+	var groups []any
+	if hs != nil {
+		groups, _ = hs.vals["PreToolUse"].([]any)
+	}
+	registered := false
+	for _, g := range groups {
+		group, _ := g.(*object)
+		if group == nil {
+			continue
+		}
+		inner, _ := group.vals["hooks"].([]any)
+		for _, h := range inner {
+			o, _ := h.(*object)
+			if o == nil || !isOurHook(o) {
+				continue
+			}
+			args, _ := o.vals["args"].([]any)
+			if len(args) != 2 || args[0] != "hook" || args[1] != "pre-tool" {
+				continue
+			}
+			registered = true
+			if group.vals["matcher"] == hooks.PreToolMatcher && o.vals["onFailure"] == "block" {
+				return ""
+			}
+		}
+	}
+	if !registered {
+		return file + " registers no send gate"
+	}
+	return file + " registers an older send gate"
+}
+
 // sameJSON reports whether two values encode to the same JSON, whatever
 // the key order.
 func sameJSON(a, b any) bool {
@@ -292,23 +338,82 @@ func withoutOurHooks(hs *object, ev string) ([]any, error) {
 	return out, nil
 }
 
-// isOurHook reports whether a hook runs the program whatsapp-mcp(.exe), in
-// exec form or as the first word of a shell command line.
-func isOurHook(h any) bool {
+// Registers reports whether the settings file at file registers server
+// with exe: a whatsapp-mcp hook that runs exe and an allow rule for one of
+// server's tools. Any other registration, such as another profile's alone
+// or another copy of the program, is not this one. It only reads.
+func Registers(file, exe, server string) bool {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return false
+	}
+	root, err := parseObject(b)
+	if err != nil {
+		return false
+	}
+	perms, _ := root.vals["permissions"].(*object)
+	var allow []any
+	if perms != nil {
+		allow, _ = perms.vals["allow"].([]any)
+	}
+	if !slices.ContainsFunc(allow, func(r any) bool {
+		s, _ := r.(string)
+		return strings.HasPrefix(s, "mcp__"+server+"__")
+	}) {
+		return false
+	}
+	hs, _ := root.vals["hooks"].(*object)
+	if hs == nil {
+		return false
+	}
+	for _, ev := range hs.keys {
+		l, _ := hs.vals[ev].([]any)
+		for _, g := range l {
+			group, _ := g.(*object)
+			if group == nil {
+				continue
+			}
+			inner, _ := group.vals["hooks"].([]any)
+			for _, h := range inner {
+				if isOurHook(h) && samePath(hookProgram(h), exe) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// samePath compares two program paths, ignoring case where the file
+// system does and the slash style.
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(filepath.FromSlash(a)), filepath.Clean(filepath.FromSlash(b))
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// hookProgram is the program a hook runs, in exec form or as the first
+// word of a shell command line; "" when it has no command.
+func hookProgram(h any) string {
 	o, ok := h.(*object)
 	if !ok {
-		return false
+		return ""
 	}
 	v, _ := o.get("command")
-	cmd, ok := v.(string)
-	if !ok {
-		return false
-	}
+	cmd, _ := v.(string)
 	prog := strings.TrimSpace(cmd)
 	if _, exec := o.get("args"); !exec {
 		prog = firstWord(prog)
 	}
-	base := strings.ToLower(path.Base(strings.ReplaceAll(prog, `\`, "/")))
+	return prog
+}
+
+// isOurHook reports whether a hook runs the program whatsapp-mcp(.exe), in
+// exec form or as the first word of a shell command line.
+func isOurHook(h any) bool {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(hookProgram(h), `\`, "/")))
 	return base == "whatsapp-mcp" || base == "whatsapp-mcp.exe"
 }
 

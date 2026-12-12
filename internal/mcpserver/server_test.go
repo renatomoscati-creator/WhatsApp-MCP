@@ -212,6 +212,10 @@ func TestToolsAreTextOnly(t *testing.T) {
 		toolRequestHistory: {"chat": chatA},
 		toolAutosendAllow:  {"task": "follow-up", "chats": []string{chatA}},
 		toolAutosendRevoke: {"task": "follow-up"},
+		toolGroupCreate:    {"name": "Cena", "participants": []string{chatA}},
+		toolGroupUpdate:    {"chat": "Calcetto", "name": "Calcetto 2"},
+		toolGroupMembers:   {"chat": "Calcetto", "action": "requests"},
+		toolGroupInvite:    {"chat": "Calcetto", "action": "get"},
 	}
 	for _, tl := range tools.Tools {
 		if tl.OutputSchema != nil {
@@ -248,12 +252,13 @@ func TestToolsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sends := map[string]bool{toolSendMessage: true, toolSendFile: true, toolRequestHistory: true, toolAutosendAllow: true, toolAutosendRevoke: true}
+	sends := map[string]bool{toolSendMessage: true, toolSendFile: true, toolRequestHistory: true, toolAutosendAllow: true, toolAutosendRevoke: true,
+		toolGroupCreate: true, toolGroupUpdate: true, toolGroupMembers: true, toolGroupInvite: true}
 	seen := 0
 	for _, tl := range tools.Tools {
 		if sends[tl.Name] {
 			seen++
-			continue // annotated as sends: TestSendToolAnnotations
+			continue // annotated as acting: TestSendToolAnnotations, TestGroupToolAnnotations
 		}
 		a := tl.Annotations
 		if a == nil || !a.ReadOnlyHint {

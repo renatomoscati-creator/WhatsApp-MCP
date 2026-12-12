@@ -92,6 +92,7 @@ func (s *Server) addSendTools(srv *mcp.Server) {
 	}, s.requestHistory)
 
 	s.addAutosendTools(srv)
+	s.addGroupTools(srv)
 }
 
 // ---- recipients ----
@@ -103,8 +104,9 @@ type recipient struct {
 	kind       string           // dm | group
 	person     *store.PersonRef // dm
 	groupName  string
-	checkPhone string // digits to verify with IsOnWhatsApp before sending; "" when known
-	first      bool   // no stored message with this person in any chat
+	checkPhone string   // digits to verify with IsOnWhatsApp before sending; "" when known
+	first      bool     // no stored message with this person in any chat
+	jids       []string // every JID stored for the person
 }
 
 // label renders the recipient for results: "Marco Rossi (+39 333 123 4567)" or the wrapped group name.
@@ -236,6 +238,9 @@ func (s *Server) dmRecipient(ctx context.Context, p *store.PersonRef, d store.De
 		r.chatID = act.DM.Chat.ID
 	}
 	r.first = (act.DM == nil || act.DM.Messages == 0) && act.GroupsTotal == 0
+	for _, j := range act.JIDs {
+		r.jids = append(r.jids, j.JID)
+	}
 	if r.jid, err = types.ParseJID(d.JID); err != nil {
 		return nil, "", err
 	}
@@ -294,7 +299,9 @@ func (s *Server) nameRecipient(ctx context.Context, arg string) (*recipient, str
 		for i := range exact {
 			b.WriteString(personLine(w, &exact[i]))
 		}
-		b.WriteString(candidateList(w, groups))
+		if len(groups) > 0 {
+			b.WriteString(candidateList(w, groups))
+		}
 		b.WriteString("Call again with to set to one of these ids.")
 		return nil, b.String(), nil
 	}
@@ -603,9 +610,26 @@ func fingerprint(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// idemWords phrase the answers to a repeated idempotency key for one kind
+// of call.
+type idemWords struct {
+	again       string // the answer's start: "Not sent again"
+	done        string // "already sent this"
+	other       string // the key's earlier use for other arguments: "a different send"
+	unconfirmed string // what to do when WhatsApp did not confirm the earlier call
+}
+
+var sendWords = idemWords{again: "Not sent again", done: "already sent this", other: "a different send: use a new key for a new message",
+	unconfirmed: "WhatsApp did not confirm that send. Check with whatsapp_read_chat whether it arrived; to send anyway, use a new key."}
+
 // idemLookup returns the earlier result for key, or a message when the key
 // was used for a different send.
 func (s *Server) idemLookup(ctx context.Context, key, fp string) (*mcp.CallToolResult, string, error) {
+	return s.idemLookupAs(ctx, key, fp, sendWords)
+}
+
+// idemLookupAs is idemLookup worded for one kind of call.
+func (s *Server) idemLookupAs(ctx context.Context, key, fp string, words idemWords) (*mcp.CallToolResult, string, error) {
 	if key == "" {
 		return nil, "", nil
 	}
@@ -624,20 +648,19 @@ func (s *Server) idemLookup(ctx context.Context, key, fp string) (*mcp.CallToolR
 		return nil, "", err
 	}
 	if rec.Fingerprint != fp {
-		return nil, fmt.Sprintf("idempotency_key %q was already used at %s for a different send: use a new key for a new message", key, fmtTS(at.Unix(), s.now())), nil
+		return nil, fmt.Sprintf("idempotency_key %q was already used at %s for %s", key, fmtTS(at.Unix(), s.now()), words.other), nil
 	}
 	if rec.Out.Unconfirmed {
 		if resolved, err := resolveUnconfirmed(ctx, s.DB, key, &rec); err != nil {
 			return nil, "", err
 		} else if resolved {
-			return textResult(fmt.Sprintf("Not sent again: idempotency_key %q was used at %s and that message was delivered. Earlier result:\n%s",
-				key, fmtTS(at.Unix(), s.now()), rec.Text)), "", nil
+			return textResult(fmt.Sprintf("%s: idempotency_key %q was used at %s and that message was delivered. Earlier result:\n%s",
+				words.again, key, fmtTS(at.Unix(), s.now()), rec.Text)), "", nil
 		}
-		res, _ := errResult("Not sent again: idempotency_key %q was used at %s and WhatsApp did not confirm that send. "+
-			"Check with whatsapp_read_chat whether it arrived; to send anyway, use a new key.", key, fmtTS(at.Unix(), s.now()))
+		res, _ := errResult("%s: idempotency_key %q was used at %s and %s", words.again, key, fmtTS(at.Unix(), s.now()), words.unconfirmed)
 		return res, "", nil
 	}
-	return textResult(fmt.Sprintf("Not sent again: idempotency_key %q already sent this at %s. Earlier result:\n%s", key, fmtTS(at.Unix(), s.now()), rec.Text)), "", nil
+	return textResult(fmt.Sprintf("%s: idempotency_key %q %s at %s. Earlier result:\n%s", words.again, key, words.done, fmtTS(at.Unix(), s.now()), rec.Text)), "", nil
 }
 
 func (s *Server) idemSave(ctx context.Context, key, fp string, res *mcp.CallToolResult, out *sendResult) error {

@@ -15,6 +15,7 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/vukappa4/whatsapp-mcp/internal/store"
 	"github.com/vukappa4/whatsapp-mcp/internal/wa"
 )
 
@@ -290,4 +291,48 @@ func TestCursorEncoding(t *testing.T) {
 			t.Fatalf("%s: %v", raw, err)
 		}
 	}
+}
+
+// A group with a known member list shows its description and members once,
+// admins first, me marked, in the block: a person listed there is not
+// repeated as a speaker. Without a list, the speakers line stays.
+func TestReadChatGroupMembers(t *testing.T) {
+	db := seed(t)
+	ctx := context.Background()
+	cs := connectWith(t, db, fixedStatus{State: wa.StateConnected, Since: t0, AccountPN: me, AccountLID: meLID})
+	group := "c_" + oneString(t, db, `SELECT id FROM chats WHERE kind = 'group'`)
+	text, _ := call(t, cs, toolReadChat, map[string]any{"chat": group})
+	if !strings.Contains(text, "Speakers: p_") || strings.Contains(text, "Members (") {
+		t.Fatalf("without a member list:\n%s", text)
+	}
+	gid, _ := strconv.ParseInt(strings.TrimPrefix(group, "c_"), 10, 64)
+	marco := oneString(t, db, `SELECT person_id FROM jids WHERE jid = '393331111111@s.whatsapp.net'`)
+	if _, err := db.Exec(`UPDATE chats SET description = 'Partite del "giovedì"' WHERE id = ?`, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceGroupMembers(ctx, db, gid, []store.GroupMember{
+		{JID: meLID.String(), PhoneJID: me.String(), Admin: true},
+		{JID: "393331111111@s.whatsapp.net"},
+		{JID: "333333333333333@lid", PhoneJID: "393339999999@s.whatsapp.net"},
+		{JID: "444444444444444@lid"},
+	}, t0.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	text, _ = call(t, cs, toolReadChat, map[string]any{"chat": group})
+	want := `Members (4, you admin): admins me; p_` + marco + ` ~Marco (+39 333 111 1111), +39 333 999 9999, 1 more`
+	if !strings.Contains(text, want) || !strings.Contains(text, `Description: "Partite del \"giovedì\""`) {
+		t.Fatalf("want %q and the description in:\n%s", want, text)
+	}
+	if strings.Contains(text, "Speakers:") {
+		t.Fatalf("a listed member repeated as a speaker:\n%s", text)
+	}
+}
+
+func oneString(t *testing.T, db *store.DB, q string, args ...any) string {
+	t.Helper()
+	var v string
+	if err := db.QueryRow(q, args...).Scan(&v); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+	return v
 }

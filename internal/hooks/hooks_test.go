@@ -504,8 +504,9 @@ func TestFlagsAreUserOnly(t *testing.T) {
 	}
 }
 
-// The registered matcher and gatedTool agree: both gate exactly the send
-// tools and the history request of any server named like whatsapp.
+// The registered matcher reaches every tool of any server named like
+// whatsapp, and gatedTool gates all of them but the read tools: a tool the
+// gate does not know is gated.
 func TestPreToolMatcher(t *testing.T) {
 	m := regexp.MustCompile(`^(?:` + PreToolMatcher + `)$`)
 	for tool, gated := range map[string]bool{
@@ -513,14 +514,69 @@ func TestPreToolMatcher(t *testing.T) {
 		"mcp__whatsapp__whatsapp_request_history": true, "mcp__whatsapp__whatsapp_read_chat": false, "mcp__whatsapp__whatsapp_get_media": false,
 		"mcp__whatsapp-dev__whatsapp_send_message": true, "mcp__whatsapp__send_message": true, "mcp__whatsapp__send_audio_message": true,
 		"mcp__WhatsApp__whatsapp_send_message": true, "mcp__my-WHATSAPP__whatsapp_send_file": true,
-		"mcp__whatsapp__list_messages": false, "mcp__claude_ai_Slack__slack_send_message": false, "mcp__claude_ai_Gmail__send_message": false,
+		"mcp__whatsapp__whatsapp_group_create": true, "mcp__whatsapp-dev__whatsapp_group_members": true, "mcp__whatsapp__anything_new": true,
+		"mcp__whatsapp__list_messages": true, "mcp__whatsapp-dev__whatsapp_status": false,
 	} {
-		if m.MatchString(tool) != gated {
-			t.Errorf("matcher on %s = %v", tool, !gated)
+		if !m.MatchString(tool) {
+			t.Errorf("matcher misses %s", tool)
 		}
 		if _, _, g := gatedTool(tool); g != gated {
 			t.Errorf("gatedTool(%s) = %v", tool, g)
 		}
+	}
+	for _, tool := range []string{"mcp__claude_ai_Slack__slack_send_message", "mcp__claude_ai_Gmail__send_message", "Bash", "mcp__notion__API-post-page"} {
+		if m.MatchString(tool) {
+			t.Errorf("matcher reaches %s", tool)
+		}
+		if _, _, g := gatedTool(tool); g {
+			t.Errorf("gatedTool(%s) = true", tool)
+		}
+	}
+	first := regexp.MustCompile(`^(?:` + FirstPreToolMatcher + `)$`)
+	for _, tool := range []string{"mcp__whatsapp__whatsapp_send_message", "mcp__whatsapp__whatsapp_request_history", "mcp__whatsapp__send_file"} {
+		if !first.MatchString(tool) {
+			t.Errorf("first matcher misses %s", tool)
+		}
+	}
+}
+
+// A read tool passes with no decision; a gated tool the gate cannot check a
+// recipient for asks even when the user's prompt asked to send, and names
+// a file it carries.
+func TestHookOtherActingTools(t *testing.T) {
+	g := newGate(t)
+	g.prompt("s", "crea un gruppo con Marco e mandagli la foto gruppo.jpg")
+	for _, tool := range ReadTools {
+		if r := g.pre("s", "mcp__whatsapp__"+tool, map[string]any{"chat": "c_1"}); r != "" {
+			t.Errorf("%s: %q", tool, r)
+		}
+	}
+	r := g.pre("s", "mcp__whatsapp__whatsapp_group_create", map[string]any{"name": "Cena", "members": []string{"p_1"}})
+	if r != "WhatsApp: whatsapp_group_create is not a read tool: it can act on your account. Confirm this whatsapp_group_create call." {
+		t.Errorf("group create: %q", r)
+	}
+	r = g.pre("s", "mcp__whatsapp__whatsapp_group_update", map[string]any{"group": "c_2", "path": filepath.Join(string(filepath.Separator)+"x", "gruppo.jpg")})
+	if !strings.HasSuffix(r, "Confirm this whatsapp_group_update call with the file gruppo.jpg.") {
+		t.Errorf("group update with a file: %q", r)
+	}
+	// The legacy bridge's read tools are not known: they ask.
+	if r := g.pre("s", "mcp__whatsapp__list_messages", map[string]any{}); !strings.Contains(r, "Confirm this list_messages call") {
+		t.Errorf("legacy read tool: %q", r)
+	}
+}
+
+// Any recipient-checked call that carries a path needs the file named in
+// the prompt, whatever the tool.
+func TestHookFileCheckedForAnyTool(t *testing.T) {
+	g := newGate(t)
+	args := map[string]any{"to": "p_1", "path": filepath.Join(string(filepath.Separator)+"x", "Business_Case_v2.pdf")}
+	g.prompt("s", "rispondi a Marco che arrivo")
+	if r := g.pre("s", "mcp__whatsapp__whatsapp_send_sticker", args); !strings.Contains(r, "does not mention a file. Confirm sending Business_Case_v2.pdf") {
+		t.Errorf("file not named: %q", r)
+	}
+	g.prompt("s", "manda a Marco il business case")
+	if r := g.pre("s", "mcp__whatsapp__whatsapp_send_sticker", args); r != "" {
+		t.Errorf("file named: %q", r)
 	}
 }
 

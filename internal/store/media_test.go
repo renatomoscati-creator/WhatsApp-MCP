@@ -182,7 +182,7 @@ func TestMigrateV3ToV4KeepsDataQualitySchema(t *testing.T) {
 	}
 	after := objects()
 	// Objects later migrations change on purpose.
-	later := map[string]bool{"table raw_events": true}
+	later := map[string]bool{"table raw_events": true, "table chats": true}
 	for k, sqlText := range before {
 		// Triggers that read media are recreated with the same text.
 		if _, ok := after[k]; !ok {

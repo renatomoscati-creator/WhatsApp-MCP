@@ -34,6 +34,10 @@ const (
 	// ("2026-10-13 3", Europe/Rome).
 	KeyHistoryRequest     = "history_request:"
 	KeyHistoryRequestsDay = "history_requests_day"
+	// KeyGroupCreated is the unix time of the last group creation;
+	// KeyGroupCreatesDay counts today's ("2026-10-13 2", Europe/Rome).
+	KeyGroupCreated    = "group_created"
+	KeyGroupCreatesDay = "group_creates_day"
 	// KeyTemporaryBan holds WhatsApp's last temporary ban, a JSON object
 	// owned by package wa.
 	KeyTemporaryBan = "temporary_ban"

@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/vukappa4/whatsapp-mcp/internal/claudecode"
@@ -80,7 +82,7 @@ func installCmd(args []string) error {
 	}
 	fmt.Printf("Daemon running from %s (pid %d), MCP on http://127.0.0.1:%d/mcp\n", dst, pid, cfg.Port)
 	removeLeftovers(dst)
-	checkClaudeSettings(cfg, dst, os.Stdout)
+	syncClaudeSettings(cfg, dst, os.Stdout)
 	return nil
 }
 
@@ -92,7 +94,7 @@ const refreshTimeout = 10 * time.Minute
 // version pins when transcription is set up but they are missing or older
 // (media.RefreshTools): the daemon runs only the pinned ones, so without
 // this an update would stop transcription. A failure is reported and the
-// install goes on, as checkClaudeSettings does: the daemon runs, and
+// install goes on, as syncClaudeSettings does: the daemon runs, and
 // whatsapp_status says transcription is not ready and why.
 func refreshTranscriptionTools(out io.Writer) {
 	dir, err := config.ToolsDir()
@@ -142,7 +144,7 @@ func uninstallCmd(args []string) error {
 	_ = os.Remove(dir) // only when empty
 	fmt.Printf("Data kept in %s.\n", cfg.DataDir)
 	fmt.Printf("If Claude Code still lists this daemon, run `whatsapp-mcp setup-claude --remove --profile %s` from any copy of the binary:\n"+
-		"until then its send-gate hooks, which run %s, block every WhatsApp send.\n", cfg.Profile, dst)
+		"until then its send-gate hooks, which run %s, block every WhatsApp tool.\n", cfg.Profile, dst)
 	return nil
 }
 
@@ -201,6 +203,9 @@ func setupClaudeCmd(args []string) error {
 		if err := claudecode.Unregister(settings, name, keep); err != nil {
 			return err
 		}
+		if err := config.ForgetClaudeDir(cfg.DataDir, dir); err != nil {
+			return fmt.Errorf("forget the Claude config folder %s: %w", dir, err)
+		}
 		if removed {
 			fmt.Printf("Removed MCP server %q.\n", name)
 		} else {
@@ -231,6 +236,9 @@ func setupClaudeCmd(args []string) error {
 	if err := claudecode.Register(settings, hookExe, name); err != nil {
 		return err
 	}
+	if err := config.RecordClaudeDir(cfg.DataDir, dir); err != nil {
+		return fmt.Errorf("record the Claude config folder %s: %w", dir, err)
+	}
 	fmt.Printf("Settings %s: read tools allowed, send-gate hooks run %s\n", settings, hookExe)
 	fmt.Println("Restart Claude Code to load them.")
 	return nil
@@ -247,15 +255,68 @@ func hookExeFor(exe string) string {
 	return exe
 }
 
-// checkClaudeSettings tells the user when the Claude Code settings the
-// profile was registered in differ from what this version registers:
-// install and update never rewrite them, setup-claude does. It only reads.
-func checkClaudeSettings(cfg *config.Config, exe string, out io.Writer) {
-	dir, err := claudecode.ConfigDir()
+// syncClaudeSettings brings the Claude Code settings the profile was
+// registered in up to this version: in every Claude config folder
+// setup-claude recorded for it, it re-registers the hooks and allow rules
+// when they differ from what this version registers, the send gate is
+// not the current one or the settings.json is gone. A recorded folder
+// that no longer exists is dropped from the record. The folder this command runs under
+// (CLAUDE_CONFIG_DIR), when not recorded, joins the record when its
+// settings already register this profile with the program the hooks run
+// (claudecode.Registers); any other folder is only checked: setup-claude
+// registers it. A failure is reported and the install goes on.
+func syncClaudeSettings(cfg *config.Config, exe string, out io.Writer) {
+	hookExe, name := hookExeFor(exe), mcpServerName(cfg.Profile)
+	dirs, err := config.LoadClaudeDirs(cfg.DataDir)
 	if err != nil {
-		return
+		fmt.Fprintf(out, "Could not read the Claude config folders setup-claude recorded: %v\n", err)
 	}
-	drift, err := claudecode.Check(filepath.Join(dir, "settings.json"), hookExeFor(exe), mcpServerName(cfg.Profile))
+	if dir, err := claudecode.ConfigDir(); err == nil && !slices.ContainsFunc(dirs, func(d string) bool { return config.SameDir(d, dir) }) {
+		switch {
+		case claudecode.Registers(filepath.Join(dir, "settings.json"), hookExe, name):
+			if err := config.RecordClaudeDir(cfg.DataDir, dir); err != nil {
+				fmt.Fprintf(out, "Could not record the Claude config folder %s: %v\n", dir, err)
+				break
+			}
+			fmt.Fprintf(out, "Claude config folder %s registers this profile: recorded, so install and update keep it current.\n", dir)
+			dirs = append(dirs, dir)
+		default:
+			checkUnrecorded(cfg, dir, hookExe, name, out)
+		}
+	}
+	for _, dir := range dirs {
+		settings := filepath.Join(dir, "settings.json")
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			if err := config.ForgetClaudeDir(cfg.DataDir, dir); err != nil {
+				fmt.Fprintf(out, "Could not drop %s from the recorded Claude config folders: %v\n", dir, err)
+				continue
+			}
+			fmt.Fprintf(out, "Claude config folder %s no longer exists: dropped from the record.\n", dir)
+			continue
+		}
+		drift, err := claudecode.Check(settings, hookExe, name)
+		if err != nil {
+			fmt.Fprintf(out, "Could not check the Claude Code settings in %s: %v\n", dir, err)
+			continue
+		}
+		if why := claudecode.GateProblem(settings); why != "" && len(drift) == 0 {
+			drift = append(drift, why)
+		}
+		if len(drift) == 0 {
+			continue
+		}
+		if err := claudecode.Register(settings, hookExe, name); err != nil {
+			fmt.Fprintf(out, "Could not update the Claude Code settings in %s: %v\n", dir, err)
+			continue
+		}
+		fmt.Fprintf(out, "Claude Code settings %s updated to this version (%s): restart Claude Code.\n", settings, strings.Join(drift, "; "))
+	}
+}
+
+// checkUnrecorded says when the settings of dir, a Claude config folder not
+// recorded for the profile, are older than this version.
+func checkUnrecorded(cfg *config.Config, dir, hookExe, name string, out io.Writer) {
+	drift, err := claudecode.Check(filepath.Join(dir, "settings.json"), hookExe, name)
 	if err != nil {
 		fmt.Fprintf(out, "Could not check the Claude Code settings in %s: %v\n", dir, err)
 		return

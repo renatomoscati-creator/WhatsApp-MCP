@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +45,8 @@ func load(t *testing.T, file string) (settings, string) {
 
 // A fresh registration holds both hooks on the binary in exec form (no shell
 // between Claude Code and the binary), blocks a send when the gate fails to
-// run, gates the send tools and allows exactly the read tools.
+// run, runs the gate on every tool of the server and allows exactly the
+// read tools.
 func TestRegisterFresh(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "sub", "settings.json")
 	if err := Register(file, exe, "whatsapp"); err != nil {
@@ -75,13 +76,13 @@ func TestRegisterFresh(t *testing.T) {
 	if s.Hooks["PreToolUse"][0].Matcher != hooks.PreToolMatcher {
 		t.Errorf("matcher %q", s.Hooks["PreToolUse"][0].Matcher)
 	}
-	m := regexp.MustCompile(`^(?:` + hooks.PreToolMatcher + `)$`)
-	if len(s.Permissions.Allow) != len(ReadTools) {
+	if len(s.Permissions.Allow) != len(hooks.ReadTools) {
 		t.Errorf("allow rules = %v", s.Permissions.Allow)
 	}
 	for _, a := range s.Permissions.Allow {
-		if m.MatchString(a) || !strings.HasPrefix(a, "mcp__whatsapp__whatsapp_") {
-			t.Errorf("allow rule %s", a)
+		tool, ok := strings.CutPrefix(a, "mcp__whatsapp__")
+		if !ok || !slices.Contains(hooks.ReadTools, tool) {
+			t.Errorf("allow rule %s is not a read tool's", a)
 		}
 	}
 }
@@ -152,7 +153,7 @@ func TestRegisterExistingAndUnregister(t *testing.T) {
 	if strings.Count(text, "whatsapp-mcp.exe") != 2 || strings.Contains(text, "Old Path") {
 		t.Errorf("earlier hooks not replaced:\n%s", text)
 	}
-	if len(s.Permissions.Allow) != 1+len(ReadTools) || s.Permissions.Allow[0] != "Bash(git status)" {
+	if len(s.Permissions.Allow) != 1+len(hooks.ReadTools) || s.Permissions.Allow[0] != "Bash(git status)" {
 		t.Errorf("allow = %v", s.Permissions.Allow)
 	}
 	pre := s.Hooks["PreToolUse"]
@@ -262,7 +263,7 @@ func TestUnregisterKeepsHooksForAnotherProfile(t *testing.T) {
 	if strings.Contains(text, "bin-dev") || strings.Contains(text, "whatsapp-dev") {
 		t.Errorf("dev left behind:\n%s", text)
 	}
-	if len(s.Permissions.Allow) != len(ReadTools) || len(s.Hooks["PreToolUse"]) != 1 ||
+	if len(s.Permissions.Allow) != len(hooks.ReadTools) || len(s.Hooks["PreToolUse"]) != 1 ||
 		s.Hooks["PreToolUse"][0].Hooks[0].Command != filepath.ToSlash(exe) || len(s.Hooks["UserPromptSubmit"]) != 1 {
 		t.Errorf("prod registration damaged:\n%s", text)
 	}
@@ -350,8 +351,8 @@ func TestCheck(t *testing.T) {
 		t.Fatalf("reordered keys: %v", d)
 	}
 
-	// An earlier version: a narrower matcher, a missing read tool rule.
-	older := strings.Replace(string(sorted), "whatsapp_send_.*|", "whatsapp_send_message|", 1)
+	// An earlier version: the first release's matcher, a missing read tool rule.
+	older := strings.Replace(string(sorted), hooks.PreToolMatcher, hooks.FirstPreToolMatcher, 1)
 	older = strings.Replace(older, `,"mcp__whatsapp__whatsapp_get_media"`, "", 1)
 	if older == string(sorted) || strings.Contains(older, "get_media") {
 		t.Fatalf("test edit did not apply: %s", older)
@@ -433,5 +434,70 @@ func TestGateTimeout(t *testing.T) {
 	}
 	if _, err := GateTimeout(filepath.Join(dir, "missing.json")); err == nil {
 		t.Error("missing file read")
+	}
+}
+
+// GateProblem accepts only a file whose gate runs under the current matcher
+// and blocks on failure.
+func TestGateProblem(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "settings.json")
+	if why := GateProblem(file); !strings.Contains(why, "does not exist") {
+		t.Fatalf("missing file: %q", why)
+	}
+	if err := os.WriteFile(file, []byte(`{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if why := GateProblem(file); !strings.Contains(why, "registers no send gate") {
+		t.Fatalf("no gate: %q", why)
+	}
+	if err := Register(file, exe, "whatsapp"); err != nil {
+		t.Fatal(err)
+	}
+	if why := GateProblem(file); why != "" {
+		t.Fatalf("fresh registration: %q", why)
+	}
+	b, _ := os.ReadFile(file)
+	for name, edit := range map[string][2]string{
+		"first matcher": {hooks.PreToolMatcher, hooks.FirstPreToolMatcher},
+		"fails open":    {`"onFailure": "block"`, `"onFailure": "ignore"`},
+	} {
+		older := strings.Replace(string(b), edit[0], edit[1], 1)
+		if older == string(b) {
+			t.Fatalf("%s: test edit did not apply: %s", name, b)
+		}
+		if err := os.WriteFile(file, []byte(older), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if why := GateProblem(file); !strings.Contains(why, "registers an older send gate") {
+			t.Errorf("%s: %q", name, why)
+		}
+	}
+	if err := os.WriteFile(file, []byte(`{"hooks": `), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if why := GateProblem(file); !strings.Contains(why, "not valid JSON") {
+		t.Fatalf("invalid JSON: %q", why)
+	}
+}
+
+// Registers needs both this program's hook and an allow rule of the server.
+func TestRegisters(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "bin", "whatsapp-mcp.exe")
+	file := filepath.Join(dir, "settings.json")
+	if Registers(file, exe, "whatsapp-dev") {
+		t.Fatal("no file registers")
+	}
+	if err := Register(file, exe, "whatsapp"); err != nil {
+		t.Fatal(err)
+	}
+	if Registers(file, exe, "whatsapp-dev") {
+		t.Error("another server's registration counts")
+	}
+	if !Registers(file, exe, "whatsapp") {
+		t.Error("own registration not seen")
+	}
+	if Registers(file, filepath.Join(dir, "other", "whatsapp-mcp.exe"), "whatsapp") {
+		t.Error("another program's hooks count")
 	}
 }

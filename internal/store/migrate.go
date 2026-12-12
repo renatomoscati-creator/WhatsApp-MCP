@@ -18,7 +18,7 @@ type migration struct {
 
 // migrations is append-only. Entry i upgrades the schema to version i+1.
 // Never edit an applied entry: add a new one.
-var migrations = []migration{{sql: schemaV1}, {sql: schemaV2}, {sql: schemaV3}, {sql: schemaV4, noFK: true}, {sql: schemaV5}, {sql: schemaV6}, {sql: schemaV7}, {sql: schemaV8}, {sql: schemaV9}, {sql: schemaV10}, {sql: schemaV11}, {sql: schemaV12}, {sql: schemaV13}, {sql: schemaV14}}
+var migrations = []migration{{sql: schemaV1}, {sql: schemaV2}, {sql: schemaV3}, {sql: schemaV4, noFK: true}, {sql: schemaV5}, {sql: schemaV6}, {sql: schemaV7}, {sql: schemaV8}, {sql: schemaV9}, {sql: schemaV10}, {sql: schemaV11}, {sql: schemaV12}, {sql: schemaV13}, {sql: schemaV14}, {sql: schemaV15}}
 
 // SchemaVersion is the version a fresh database ends at.
 func SchemaVersion() int { return len(migrations) }
@@ -380,6 +380,22 @@ CREATE TRIGGER media_fts_transcript AFTER UPDATE OF transcript ON media BEGIN
 	INSERT INTO messages_fts(rowid, text, transcript)
 	SELECT id, text, COALESCE(new.transcript, '') FROM messages WHERE media_id = new.id;
 END;
+`
+
+// schemaV15: group members as WhatsApp lists them, fetched on connect and
+// after a create and kept current by live group changes. members_at is when
+// the list was fetched: NULL while no list is known, so changes are applied
+// only on top of a fetched list. A row is keyed by the member's JID, never
+// by a person id: a reingest reuses those.
+const schemaV15 = `
+ALTER TABLE chats ADD COLUMN members_at INTEGER;
+CREATE TABLE group_members (
+	chat_id   INTEGER NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+	jid       TEXT    NOT NULL,             -- as the group lists it: phone JID or LID
+	phone_jid TEXT    NOT NULL DEFAULT '',  -- the phone JID listed with a LID, '' when unknown
+	admin     INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat_id, jid)
+);
 `
 
 // schemaV14: autosend approvals. A rule lets one Desktop scheduled task, of

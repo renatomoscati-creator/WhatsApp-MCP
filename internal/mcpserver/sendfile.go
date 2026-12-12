@@ -213,42 +213,46 @@ func (s *Server) historyQuota(ctx context.Context, chatID int64) (string, error)
 		return fmt.Sprintf("Not requested: older history of this chat was asked for at %s; ask again after %s (at most one request per chat every 10 minutes).",
 			fmtTS(last.Unix(), now), fmtTS(last.Add(historyPerChatEvery).Unix(), now)), nil
 	}
-	day, n, err := s.historyDay(ctx)
+	n, err := s.countToday(ctx, store.KeyHistoryRequestsDay)
 	if err != nil {
 		return "", err
 	}
-	if day == now.In(rome).Format("2006-01-02") && n >= historyPerDay {
+	if n >= historyPerDay {
 		return fmt.Sprintf("Not requested: %d history requests today already, the daily limit; ask again tomorrow.", n), nil
 	}
 	return "", nil
 }
 
-// historyDay reads the day (Europe/Rome) and count of today's history requests.
-func (s *Server) historyDay(ctx context.Context) (string, int, error) {
-	v, _, err := store.GetState(ctx, s.DB, store.KeyHistoryRequestsDay)
+// countToday reads a daily counter kept under key as "<day> <count>"
+// (Europe/Rome): today's count, 0 on another day.
+func (s *Server) countToday(ctx context.Context, key string) (int, error) {
+	v, _, err := store.GetState(ctx, s.DB, key)
 	if err != nil {
-		return "", 0, err
+		return 0, err
 	}
 	day, count, _ := strings.Cut(v, " ")
+	if day != s.now().In(rome).Format("2006-01-02") {
+		return 0, nil
+	}
 	n, _ := strconv.Atoi(count)
-	return day, n, nil
+	return n, nil
+}
+
+// countOneToday adds one to the daily counter under key.
+func (s *Server) countOneToday(ctx context.Context, key string) error {
+	n, err := s.countToday(ctx, key)
+	if err != nil {
+		return err
+	}
+	return store.SetState(ctx, s.DB, key, fmt.Sprintf("%s %d", s.now().In(rome).Format("2006-01-02"), n+1))
 }
 
 // recordHistoryRequest counts a history request that was sent.
 func (s *Server) recordHistoryRequest(ctx context.Context, chatID int64) error {
-	now := s.now()
-	if err := store.SetState(ctx, s.DB, store.KeyHistoryRequest+strconv.FormatInt(chatID, 10), strconv.FormatInt(now.Unix(), 10)); err != nil {
+	if err := store.SetState(ctx, s.DB, store.KeyHistoryRequest+strconv.FormatInt(chatID, 10), strconv.FormatInt(s.now().Unix(), 10)); err != nil {
 		return err
 	}
-	day, n, err := s.historyDay(ctx)
-	if err != nil {
-		return err
-	}
-	today := now.In(rome).Format("2006-01-02")
-	if day != today {
-		n = 0
-	}
-	return store.SetState(ctx, s.DB, store.KeyHistoryRequestsDay, fmt.Sprintf("%s %d", today, n+1))
+	return s.countOneToday(ctx, store.KeyHistoryRequestsDay)
 }
 
 // oldestMessage is the anchor of a history request: the chat's oldest stored message.

@@ -43,8 +43,8 @@ type nameRefresh struct {
 	log   func(msg string, args ...any)
 }
 
-// run refreshes every joined group, every subscribed newsletter that has a
-// chat, then looks up groups that still have no name (left groups, groups
+// run refreshes every joined group (name, description and members), every
+// subscribed newsletter that has a chat, then looks up groups that still have no name (left groups, groups
 // only seen in history). Lookups tolerate failure: a left group answers
 // "not in group", which is recorded on the chat with a growing backoff.
 func (r nameRefresh) run(ctx context.Context) error {
@@ -52,13 +52,30 @@ func (r nameRefresh) run(ctx context.Context) error {
 	if groups, err := r.api.GetJoinedGroups(ctx); err != nil {
 		errs = append(errs, err)
 	} else if err := r.db.Tx(ctx, func(tx *sql.Tx) error {
+		joined := map[int64]bool{}
 		for _, g := range groups {
 			id, err := store.EnsureChat(ctx, tx, g.JID.String(), "group")
 			if err != nil {
 				return err
 			}
+			joined[id] = true
 			if err := r.storeGroup(ctx, tx, id, g.Name, g.Topic, nil); err != nil {
 				return err
+			}
+			if err := store.ReplaceGroupMembers(ctx, tx, id, GroupMembersOf(g), r.now().Unix()); err != nil {
+				return err
+			}
+		}
+		// A group no longer joined gets no more member changes.
+		listed, err := store.GroupsWithMembers(ctx, tx)
+		if err != nil {
+			return err
+		}
+		for _, id := range listed {
+			if !joined[id] {
+				if err := store.ForgetGroupMembers(ctx, tx, id); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

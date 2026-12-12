@@ -123,7 +123,7 @@ macOS:
 "$HOME/Library/Application Support/WhatsAppMCP/bin/whatsapp-mcp" setup-claude
 ```
 
-It registers the MCP server `whatsapp` at user scope through the `claude` CLI, and adds to the user's Claude Code `settings.json` the allow rules for the read tools and the two hooks that confirm sends. It keeps everything else in that file. Worked when it prints `Restart Claude Code to load them.`
+It registers the MCP server `whatsapp` at user scope through the `claude` CLI, and adds to the user's Claude Code `settings.json` the allow rules for the read tools and the two hooks of the send gate, which confirms every WhatsApp tool that is not a read tool. It keeps everything else in that file, and records the folder in the profile's data folder (`claude-dirs.json`) so `install` and `update` keep its settings current. Worked when it prints `Restart Claude Code to load them.`
 
 It writes the Claude config folder named by `CLAUDE_CONFIG_DIR`, else `~/.claude`. When the user runs Claude Code with more than one config folder, run it once for each, with `CLAUDE_CONFIG_DIR` set to that folder.
 
@@ -199,8 +199,9 @@ It compares the installed program's version with the latest release, downloads t
 - `update` works on the installed profile, whose daemon always uses the profile's own data folder: it refuses `--data-dir`.
 - On macOS, `update` ends with a reminder: a Full Disk Access entry for the program stops applying after an update. If the user had added one (step 7), they remove it, add it again, then run `install` with the installed program, as [Long commands](#long-commands) says.
 - When voice notes are set up (step 6), `install` also installs the transcription programs this version runs. If that fails it prints `Transcription programs not installed, voice notes stay untranscribed: ...` and the daemon runs without transcription: run the `setup-transcription` command that line names, then `install`, as step 6 says.
-- Scheduled follow-ups (README) need the program the hooks run at this version or later, and the hooks this version registers. The hooks run prod's installed program: update prod, then run `setup-claude` as in step 5 for every Claude config folder the user uses, such as `~/.claude` and `~/.claude-work` (it gives the send gate the 30 s timeout a scheduled run needs), and restart Claude Code.
-- `update` never changes the Claude Code settings. When they are older than the program, `install` prints `Claude Code settings in <folder> are older than this version: run ...`. Only then, run `setup-claude` again as in step 5, once for every Claude config folder the user uses, and tell the user to restart Claude Code.
+- Scheduled follow-ups (README) need the program the hooks run at this version or later, and the hooks this version registers. The hooks run prod's installed program: update prod.
+- `install`, and so `update`, re-registers the hooks in every Claude config folder `setup-claude` recorded for the profile whose settings are older than the program or missing, and prints `Claude Code settings <file> updated to this version`: tell the user to restart Claude Code. A recorded folder that no longer exists is dropped from the record. The folder `install` runs under joins the record, printing `Claude config folder <folder> registers this profile: recorded`, when its `settings.json` already registers this profile with the program the hooks run; any other unrecorded folder is only checked: `install` prints `Claude Code settings in <folder> are older than this version: run ...`. Then run `setup-claude` again as in step 5, once for every Claude config folder the user uses, such as `~/.claude` and `~/.claude-work`, and tell the user to restart Claude Code.
+- The group tools run only on a receipt the send gate leaves for that very call when it asks (in the profile's data folder, `gate-receipts`, valid 15 minutes). From a Claude config folder whose settings or hook program are older, no receipt comes, and the daemon refuses the call: `the WhatsApp send gate did not check this call`. Then run `update` and `setup-claude` in that folder as the error says, and restart Claude Code.
 
 ### Move from a source install
 
@@ -252,4 +253,4 @@ cp "$HOME/Library/Application Support/WhatsAppMCP/bin/whatsapp-mcp" "${TMPDIR:-/
 rm "${TMPDIR:-/tmp}/whatsapp-mcp-uninstall"
 ```
 
-`setup-claude --remove` takes the server, hooks and allow rules out of Claude Code: run it once for every Claude config folder the user uses, as in step 5. `uninstall` stops the daemon and removes its task or LaunchAgent and its program. `unlink` logs the device out, so the phone no longer lists it. The messages stay in `%LOCALAPPDATA%\WhatsAppMCP` (macOS: `~/Library/Application Support/WhatsAppMCP`) until the user deletes that folder.
+`setup-claude --remove` takes the server, hooks and allow rules out of Claude Code and drops the folder from the profile's record: run it once for every Claude config folder the user uses, as in step 5. `uninstall` stops the daemon and removes its task or LaunchAgent and its program. `unlink` logs the device out, so the phone no longer lists it. The messages stay in `%LOCALAPPDATA%\WhatsAppMCP` (macOS: `~/Library/Application Support/WhatsAppMCP`) until the user deletes that folder.

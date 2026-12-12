@@ -463,6 +463,8 @@ func TestAutosendOnlyTextMessages(t *testing.T) {
 		{sendFile, map[string]any{"to": "c_1", "path": `C:\x\fattura.pdf`}, "this send to c_1"},
 		{history, map[string]any{"chat": "c_1"}, "this history request for c_1"},
 		{"mcp__whatsapp__send_message", map[string]any{"recipient": "393331234567", "message": "x"}, "this send to 393331234567"},
+		{"mcp__whatsapp__whatsapp_group_create", map[string]any{"name": "Cena", "members": []string{"c_1"}}, "this whatsapp_group_create call"},
+		{"mcp__whatsapp__list_messages", map[string]any{}, "this list_messages call"},
 	}
 	env := a.env(true)
 	env.Resolver = noResolver{t}
@@ -470,6 +472,12 @@ func TestAutosendOnlyTextMessages(t *testing.T) {
 		kind, r := a.call(env, "sched-1", c.tool, c.args)
 		if kind != deny || !strings.Contains(r, "is not approved for "+c.what+" "+only) {
 			t.Errorf("%s: %s %q", c.tool, kind, r)
+		}
+	}
+	// Read tools pass with nobody present.
+	for _, tool := range ReadTools {
+		if kind, r := a.call(env, "sched-1", "mcp__whatsapp__"+tool, map[string]any{"chat": "c_1"}); kind != silent {
+			t.Errorf("%s: %s %q", tool, kind, r)
 		}
 	}
 	if kind, r := a.callRaw(env, []byte(`{"session_id":"sched-1","tool_name":"`+send+`",`)); kind != deny ||
@@ -885,7 +893,9 @@ func TestApprovalCardDenies(t *testing.T) {
 		{name: "run file names a task", session: "sched-1", args: ok, why: "never by a scheduled run"},
 		{name: "run file of a continued run", session: "sched-cont", args: ok, why: "never by a scheduled run"},
 		{name: "run file unreadable", session: "sched-bad", args: ok, why: "cannot tell whether this session is a scheduled run",
-			setup: func(a *auto) { a.write(filepath.Join(a.org, "local_bad.json"), []byte(`{"cliSessionId": "sched-bad", `)) }},
+			setup: func(a *auto) {
+				a.write(filepath.Join(a.org, "local_bad.json"), []byte(`{"cliSessionId": "sched-bad", `))
+			}},
 		{name: "session in bypassPermissions", session: "s1", mode: "bypassPermissions", args: ok, why: "this session's permission mode is bypassPermissions, which may settle"},
 		{name: "session in dontAsk", session: "s1", mode: "dontAsk", args: ok, why: "this session's permission mode is dontAsk, which may settle"},
 		{name: "session without a mode", session: "s1", mode: "none", args: ok, why: "this session has no permission mode"},
@@ -1036,5 +1046,31 @@ func TestTaskModeFromSettings(t *testing.T) {
 	a.projectSettings("settings.local.json", `{"permissions": {"defaultMode": "bypassPermissions"}}`)
 	if kind, r := a.callMode(a.env(false), "default", "s1", allowTool, args); kind != ask || !strings.Contains(r, ", mode plan, folder ") {
 		t.Fatalf("task mode: %s %q", kind, r)
+	}
+}
+
+// The group tools act on the account: a scheduled run with nobody present
+// is denied each of them, and once a person typed in it each one asks.
+func TestGroupToolsNeverRunUnattended(t *testing.T) {
+	a := newAuto(t)
+	args := map[string]any{"chat": "c_2", "name": "Cena", "participants": []string{"p_1"}, "people": []string{"p_1"},
+		"path": filepath.Join(string(filepath.Separator)+"x", "gruppo.jpg"), "action": "add"}
+	tools := []string{"whatsapp_group_create", "whatsapp_group_update", "whatsapp_group_members", "whatsapp_group_invite"}
+	for _, tool := range tools {
+		for _, server := range []string{"whatsapp", "whatsapp-dev"} {
+			kind, r := a.call(a.env(true), "sched-1", "mcp__"+server+"__"+tool, args)
+			if kind != deny || !strings.Contains(r, "nobody present and is not approved for this "+tool+" call") {
+				t.Errorf("%s on %s unattended: %s %q", tool, server, kind, r)
+			}
+		}
+	}
+	sched := PromptOptions{Scheduled: true}
+	a.prompt(sched, "sched-1", "task prompt")
+	a.prompt(sched, "sched-1", "crea il gruppo Cena con Marco")
+	for _, tool := range tools {
+		if kind, r := a.call(a.env(true), "sched-1", "mcp__whatsapp__"+tool, args); kind != ask ||
+			!strings.Contains(r, tool+" is not a read tool: it can act on your account. Confirm this "+tool+" call with the file gruppo.jpg.") {
+			t.Errorf("%s after a person typed: %s %q", tool, kind, r)
+		}
 	}
 }

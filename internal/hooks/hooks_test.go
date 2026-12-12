@@ -555,7 +555,7 @@ func TestHookOtherActingTools(t *testing.T) {
 	if r != "WhatsApp: whatsapp_group_create is not a read tool: it can act on your account. Confirm this whatsapp_group_create call." {
 		t.Errorf("group create: %q", r)
 	}
-	r = g.pre("s", "mcp__whatsapp__whatsapp_group_update", map[string]any{"group": "c_2", "path": `C:\x\gruppo.jpg`})
+	r = g.pre("s", "mcp__whatsapp__whatsapp_group_update", map[string]any{"group": "c_2", "path": filepath.Join(string(filepath.Separator)+"x", "gruppo.jpg")})
 	if !strings.HasSuffix(r, "Confirm this whatsapp_group_update call with the file gruppo.jpg.") {
 		t.Errorf("group update with a file: %q", r)
 	}
@@ -569,7 +569,7 @@ func TestHookOtherActingTools(t *testing.T) {
 // the prompt, whatever the tool.
 func TestHookFileCheckedForAnyTool(t *testing.T) {
 	g := newGate(t)
-	args := map[string]any{"to": "p_1", "path": `C:\x\Business_Case_v2.pdf`}
+	args := map[string]any{"to": "p_1", "path": filepath.Join(string(filepath.Separator)+"x", "Business_Case_v2.pdf")}
 	g.prompt("s", "rispondi a Marco che arrivo")
 	if r := g.pre("s", "mcp__whatsapp__whatsapp_send_sticker", args); !strings.Contains(r, "does not mention a file. Confirm sending Business_Case_v2.pdf") {
 		t.Errorf("file not named: %q", r)

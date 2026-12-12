@@ -1054,7 +1054,7 @@ func TestTaskModeFromSettings(t *testing.T) {
 func TestGroupToolsNeverRunUnattended(t *testing.T) {
 	a := newAuto(t)
 	args := map[string]any{"chat": "c_2", "name": "Cena", "participants": []string{"p_1"}, "people": []string{"p_1"},
-		"path": `C:\x\gruppo.jpg`, "action": "add"}
+		"path": filepath.Join(string(filepath.Separator)+"x", "gruppo.jpg"), "action": "add"}
 	tools := []string{"whatsapp_group_create", "whatsapp_group_update", "whatsapp_group_members", "whatsapp_group_invite"}
 	for _, tool := range tools {
 		for _, server := range []string{"whatsapp", "whatsapp-dev"} {

@@ -36,10 +36,11 @@ func audioDemuxer(path string, voice bool) (string, error) {
 	return format, nil
 }
 
-// ffmpegArgs decodes path to 16 kHz mono WAV on stdout. The input format is
-// forced (no probing) and only the file and pipe protocols are allowed, so
-// no input can make ffmpeg open a URL.
-func ffmpegArgs(path, format string) []string {
+// ffmpegArgs decodes path to 16 kHz mono 16-bit audio on stdout, as out:
+// "wav", or "s16le" for the samples alone. The input format is forced (no
+// probing) and only the file and pipe protocols are allowed, so no input can
+// make ffmpeg open a URL.
+func ffmpegArgs(path, format, out string) []string {
 	return []string{"-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", format,
-		"-i", "file:" + path, "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1"}
+		"-i", "file:" + path, "-vn", "-ar", fmt.Sprint(pcmRate), "-ac", "1", "-f", out, "pipe:1"}
 }

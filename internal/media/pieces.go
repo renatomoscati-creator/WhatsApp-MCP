@@ -50,9 +50,13 @@ func pieces(r io.Reader, yield func(pcm []byte) error) error {
 	for {
 		n, err := r.Read(chunk)
 		buf = append(buf, chunk[:n]...)
+		if err != nil && err != io.EOF {
+			return err
+		}
 		for len(buf) >= pieceMax+pieceTail {
 			cut := pieceMin + quietest(buf[pieceMin:pieceMax])
-			if err := yield(buf[:cut]); err != nil {
+			// The capacity ends with the piece: the audio after it is not yield's.
+			if err := yield(buf[:cut:cut]); err != nil {
 				return err
 			}
 			buf = append(buf[:0], buf[cut:]...)
@@ -64,14 +68,12 @@ func pieces(r io.Reader, yield func(pcm []byte) error) error {
 			}
 			return nil
 		}
-		if err != nil {
-			return err
-		}
 	}
 }
 
 // quietest returns the offset in pcm, on a sample, of the middle of its
-// quietest quietFrames frames: the first of them when several are as quiet.
+// quietest quietFrames frames: the last of them when several are as quiet, so
+// the piece is as long as it may be.
 // pcm holds at least quietFrames frames.
 func quietest(pcm []byte) int {
 	energy := make([]uint64, len(pcm)/quietFrame)
@@ -92,7 +94,7 @@ func quietest(pcm []byte) int {
 		if i >= quietFrames {
 			sum -= energy[i-quietFrames]
 		}
-		if i == quietFrames-1 || sum < least {
+		if i == quietFrames-1 || sum <= least {
 			least, first = sum, i-quietFrames+1
 		}
 	}
@@ -139,9 +141,14 @@ func (o ffmpegOutput) Read(p []byte) (int, error) {
 
 // transcribePieces runs ffmpeg once, which decodes to PCM on its stdout, and
 // the engine once for each piece of that audio, fed as WAV on stdin. It
-// returns the pieces' texts joined by spaces. As pipeline does, it reports the
-// cause: an ffmpeg that fails is ffmpeg's failure, whatever the engine would
-// make of the audio it left; an engine that fails on a piece is the engine's.
+// returns the pieces' texts joined by spaces. It reports the cause: an engine
+// that fails on a piece is the engine's failure, and an ffmpeg that fails is
+// ffmpeg's, whatever the engine would make of the audio it left. One failure
+// fails the whole audio: a text with a hole is no transcript.
+//
+// ffmpeg waits on its full pipe while the engine runs, so it holds the file
+// open until the last piece is read: on Windows the file cannot be renamed or
+// removed meanwhile.
 func transcribePieces(ctx context.Context, ffmpeg string, ffmpegArgs []string, engine string, engineArgs []string) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -168,6 +175,13 @@ func transcribePieces(ctx context.Context, ffmpeg string, ffmpegArgs []string, e
 		}
 		return waitErr
 	}
+	// However this ends, with a panic in a piece too, ffmpeg ends and is
+	// waited for: after a failing engine it still decodes, blocked on its
+	// full pipe.
+	defer func() {
+		cancel()
+		_ = wait()
+	}()
 	var texts []string
 	decoded := false
 	err = pieces(ffmpegOutput{pcm, wait}, func(piece []byte) error {
@@ -183,10 +197,6 @@ func transcribePieces(ctx context.Context, ffmpeg string, ffmpegArgs []string, e
 		return nil
 	})
 	if err != nil {
-		// After a failing engine ffmpeg still decodes, blocked on its full
-		// pipe: end it.
-		cancel()
-		_ = wait()
 		return "", err
 	}
 	if !decoded {
@@ -196,7 +206,8 @@ func transcribePieces(ctx context.Context, ffmpeg string, ffmpegArgs []string, e
 }
 
 // runEngine runs the engine on one piece of PCM and returns its stdout. An
-// engine that leaves audio unread failed, whatever it reports.
+// engine that leaves audio unread failed, whatever it reports; audio that
+// fits the pipe's own buffer, a second or two, counts as read.
 func runEngine(ctx context.Context, engine string, args []string, pcm []byte) ([]byte, error) {
 	c := exec.CommandContext(ctx, engine, args...)
 	childproc.Background(c)

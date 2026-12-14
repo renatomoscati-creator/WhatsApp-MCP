@@ -36,9 +36,9 @@ const (
 )
 
 // CLITranscriber runs a whisper.cpp command-line tool (see toolExe), fed on
-// stdin the 16 kHz mono WAV that ffmpeg decodes, with a model from the shared
-// tools directory. Child processes have no console window and run below
-// normal priority.
+// stdin 16 kHz mono WAV of the audio ffmpeg decodes, with a model from the
+// shared tools directory. Child processes have no console window and run
+// below normal priority.
 type CLITranscriber struct {
 	Choice   string // EngineParakeet or EngineWhisper
 	ToolsDir string

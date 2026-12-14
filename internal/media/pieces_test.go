@@ -121,7 +121,7 @@ func TestTranscribePiecesJoinsTheTexts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	text, err := transcribePieces(ctx, exe, args("ffmpeg-pcm"), exe, args("engine-measures"))
-	if want := "100.15 120.01 119.99 120.01 139.84"; err != nil || text != want {
+	if want := "100.25 119.99 120.01 119.99 139.76"; err != nil || text != want {
 		t.Fatalf("text %q, %v, want %q", text, err, want)
 	}
 	// A piece without speech adds nothing, and is no failure.
@@ -179,12 +179,17 @@ func TestTranscribePiecesReportsTheCause(t *testing.T) {
 func TestTranscribePiecesEndsAtTheDeadline(t *testing.T) {
 	exe, args := helper(t)
 	for _, ffmpeg := range []string{"ffmpeg-pcm", "ffmpeg-streams", "ffmpeg-decodes"} {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		const deadline = 4 * time.Second
+		ctx, cancel := context.WithTimeout(context.Background(), deadline)
 		start := time.Now()
 		_, err := transcribePieces(ctx, exe, args(ffmpeg), exe, args("engine-hangs"))
+		took := time.Since(start)
+		timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 		cancel()
-		if err == nil || time.Since(start) > 30*time.Second {
-			t.Errorf("%s: error %v after %s", ffmpeg, err, time.Since(start).Round(time.Second))
+		// It ends at the deadline: not before, which is another failure, and
+		// not when the engine would.
+		if err == nil || !timedOut || took < deadline || took > 30*time.Second {
+			t.Errorf("%s: error %v after %s", ffmpeg, err, took.Round(100*time.Millisecond))
 		}
 	}
 }

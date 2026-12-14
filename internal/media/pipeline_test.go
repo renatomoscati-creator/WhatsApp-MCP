@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -72,6 +73,47 @@ func TestPipelineHelperProcess(t *testing.T) {
 		// whisper-cli on audio it cannot read, as parakeet-cli exits: 0.
 		io.Copy(io.Discard, os.Stdin)
 		fmt.Fprintln(os.Stderr, "error: failed to read audio file '-'")
+		os.Exit(0)
+	case "ffmpeg-pcm":
+		// Ten minutes of speech-like PCM, in short writes.
+		pcm := testPCM(600, 100, 220, 340, 460)
+		for len(pcm) > 0 {
+			n := min(len(pcm), 4097)
+			os.Stdout.Write(pcm[:n])
+			pcm = pcm[n:]
+		}
+		os.Exit(0)
+	case "ffmpeg-empty":
+		os.Exit(0)
+	case "ffmpeg-truncated":
+		// A file cut short: what decodes, then the error.
+		os.Stdout.Write(make([]byte, 64<<10))
+		fmt.Fprintln(os.Stderr, "Invalid data found when processing input")
+		os.Exit(1)
+	case "engine-measures":
+		// Prints the length of the WAV on stdin, whose header must state it.
+		wav, _ := io.ReadAll(os.Stdin)
+		if len(wav) < 44 || !bytes.Equal(wav[:44], wavHeader(len(wav)-44)) {
+			fmt.Fprintln(os.Stderr, "error: the WAV header does not state the size of the audio")
+			os.Exit(1)
+		}
+		fmt.Printf("%.2f\r\n", float64(len(wav)-44)/pcmSecond)
+		os.Exit(0)
+	case "engine-fails-late":
+		// Fails on a piece longer than 110 s: the second one of ffmpeg-pcm.
+		wav, _ := io.ReadAll(os.Stdin)
+		if len(wav)-44 > 110*pcmSecond {
+			fmt.Fprintln(os.Stderr, "error: failed to process audio")
+			os.Exit(1)
+		}
+		fmt.Println("ok")
+		os.Exit(0)
+	case "engine-leaves":
+		// Quits without a word and without reading its audio.
+		os.Exit(0)
+	case "engine-hangs":
+		io.Copy(io.Discard, os.Stdin)
+		time.Sleep(time.Minute)
 		os.Exit(0)
 	case "engine-warns":
 		// Library lines that name an error or a warning mid-line, and

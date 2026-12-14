@@ -35,10 +35,10 @@ const (
 	EngineOff      = "off"
 )
 
-// CLITranscriber runs a whisper.cpp command-line tool (see toolExe), fed
-// 16 kHz mono WAV by ffmpeg on stdin, with a model from the shared tools
-// directory. Child processes have no console window and run below normal
-// priority.
+// CLITranscriber runs a whisper.cpp command-line tool (see toolExe), fed on
+// stdin 16 kHz mono WAV of the audio ffmpeg decodes, with a model from the
+// shared tools directory. Child processes have no console window and run
+// below normal priority.
 type CLITranscriber struct {
 	Choice   string // EngineParakeet or EngineWhisper
 	ToolsDir string
@@ -126,30 +126,32 @@ func (t *CLITranscriber) Transcribe(ctx context.Context, path string, voice bool
 	ff, _ := t.FFmpeg()
 	ctx, cancel := context.WithTimeout(ctx, timeoutFor(duration))
 	defer cancel()
-	model := modelPath(t.ToolsDir, t.model())
-	args := []string{"-m", model, "-f", "-", "-t", threads()}
-	var outBase string
-	if t.Choice == EngineWhisper {
-		// whisper-cli writes stdin results to the console, not to stdout: ask for a JSON file instead.
-		dir, err := os.MkdirTemp("", "whatsapp-mcp-whisper-")
-		if err != nil {
-			return "", "", err
-		}
-		defer os.RemoveAll(dir)
-		outBase = filepath.Join(dir, "out")
-		args = append(args, "-l", "auto", "-np", "-oj", "-of", outBase)
-	} else {
-		args = append(args, "-np")
+	text, lang, err := t.run(ctx, ff, path, format)
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		return "", "", fmt.Errorf("transcription timed out after %s", timeoutFor(duration))
 	}
-	stdout, err := pipeline(ctx, ff, ffmpegArgs(path, format), t.exe(), args)
+	return text, lang, err
+}
+
+// run transcribes path with the chosen engine. whisper-cli takes the whole
+// audio and works through it in windows of its own; parakeet-cli takes it in
+// pieces (see pieces.go).
+func (t *CLITranscriber) run(ctx context.Context, ffmpeg, path, format string) (string, string, error) {
+	args := []string{"-m", modelPath(t.ToolsDir, t.model()), "-f", "-", "-t", threads(), "-np"}
+	if t.Choice != EngineWhisper {
+		text, err := transcribePieces(ctx, ffmpeg, ffmpegArgs(path, format, "s16le"), t.exe(), args)
+		return text, "", err
+	}
+	// whisper-cli writes stdin results to the console, not to stdout: ask for a JSON file instead.
+	dir, err := os.MkdirTemp("", "whatsapp-mcp-whisper-")
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return "", "", fmt.Errorf("transcription timed out after %s", timeoutFor(duration))
-		}
 		return "", "", err
 	}
-	if t.Choice != EngineWhisper {
-		return strings.TrimSpace(string(stdout)), "", nil
+	defer os.RemoveAll(dir)
+	outBase := filepath.Join(dir, "out")
+	args = append(args, "-l", "auto", "-oj", "-of", outBase)
+	if _, err := pipeline(ctx, ffmpeg, ffmpegArgs(path, format, "wav"), t.exe(), args); err != nil {
+		return "", "", err
 	}
 	return readWhisperJSON(outBase + ".json")
 }

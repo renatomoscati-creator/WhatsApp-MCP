@@ -112,7 +112,7 @@ func TestFFmpegArgsNeverFetch(t *testing.T) {
 	run := func(path, format string, limit time.Duration) error {
 		ctx, cancel := context.WithTimeout(context.Background(), limit)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, ff, ffmpegArgs(path, format)...)
+		cmd := exec.CommandContext(ctx, ff, ffmpegArgs(path, format, "wav")...)
 		childproc.Hide(cmd)
 		cmd.Stdout = nil
 		out, err := cmd.CombinedOutput()

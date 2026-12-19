@@ -13,7 +13,9 @@ echo "== preflight"
 # ton refuses to launch if userMcp "whatsapp" is missing from ~/.claude.json
 jq -e '.mcpServers.whatsapp.url' "$HOME/.claude.json" >/dev/null || { echo "mcpServers.whatsapp missing: run scripts/register-ton-mcp.sh" >&2; exit 1; }
 [ -x "$EXE" ] || { echo "daemon binary missing at $EXE" >&2; exit 1; }
-"$EXE" status | grep -q 'running=yes' || { echo "daemon not running" >&2; exit 1; }
+# capture first: `status | grep -q` under pipefail fails on SIGPIPE when grep exits early
+STATUS="$("$EXE" status 2>&1)"
+grep -q 'running=yes' <<<"$STATUS" || { echo "daemon not running" >&2; exit 1; }
 [ "$(git -C "$HARNESS" branch --show-current)" = main ] || { echo "harness main checkout is not on main: not touching it" >&2; exit 1; }
 [ -z "$(git -C "$HARNESS" status --porcelain --untracked-files=no)" ] || { echo "harness main checkout has uncommitted changes: not touching it" >&2; exit 1; }
 [ "$(gh pr view 42 --repo "$H_REPO" --json mergeable --jq .mergeable)" = MERGEABLE ] || { echo "PR #42 not mergeable" >&2; exit 1; }

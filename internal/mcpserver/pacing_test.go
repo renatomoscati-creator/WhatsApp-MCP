@@ -125,6 +125,26 @@ func TestRefusedGroupCallUsesNoPacingSlot(t *testing.T) {
 	}
 }
 
+func TestRefusedGroupUpdateUsesNoPacingSlot(t *testing.T) {
+	l := pacing.Defaults()
+	l.MinGap, l.MaxGap, l.PerMinute = 0, 0, 1
+	g := newGroupEnv(t)
+	clk := &fakeClock{now: t0}
+	g.srv.Pace = &pacing.Pacer{Now: clk.Now, Sleep: clk.Sleep, Rand: func() float64 { return 0 }, Limits: func() pacing.Limits { return l }}
+	g.groups.calcetto(false) // not an admin: an admin-only setting is refused locally
+	args := map[string]any{"chat": "Calcetto", "announce": true}
+	for i := 0; i < 3; i++ {
+		text, isErr := call(t, g.cs, toolGroupUpdate, args)
+		if !isErr || strings.Contains(text, "pacing cap") {
+			t.Fatalf("call %d: %v %s", i, isErr, text)
+		}
+	}
+	g.groups.calcetto(true)
+	if text, isErr := call(t, g.cs, toolGroupUpdate, args); isErr || strings.Contains(text, "pacing cap") {
+		t.Fatalf("admin call after refusals: %v %s", isErr, text)
+	}
+}
+
 func TestReadOnlyFlippedWhileQueuedIsRefusedUncounted(t *testing.T) {
 	l := pacing.Defaults()
 	e := newSendEnv(t)

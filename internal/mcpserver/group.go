@@ -448,11 +448,6 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		}
 		return errResult("%s", msg)
 	}
-	// Paced after the local checks, so a refused call uses no slot.
-	if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
-		return res, nil
-	}
-
 	var steps []groupStep
 	if name != "" {
 		steps = append(steps, groupStep{"name", "set to " + w.wrap(name), false, func(ctx context.Context) error {
@@ -495,6 +490,10 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 				return errResult("%s", g.notAdmin(not, what))
 			}
 		}
+	}
+	// Paced after every local check (group lookup, admin and lock), so a refused call uses no slot.
+	if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
 	}
 
 	var b strings.Builder

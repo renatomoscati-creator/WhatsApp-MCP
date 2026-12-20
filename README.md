@@ -75,7 +75,7 @@ To look less like a bot, the daemon paces everything it sends to WhatsApp (texts
 - At least 2 to 5 s (random) between two actions. An action that comes early waits; it is not refused.
 - At most 8 actions per minute, 60 per hour and 10 first messages to people you never wrote to per day (rolling windows). Over a cap the call is refused with the cap, when it resets and "do not retry sooner". History requests wait for the gap but do not count toward the caps.
 
-The counters are kept in `pacing.json` in the data folder, so a restart does not reset them. To change a limit, add for example `"pacing": {"min_gap_seconds": 3, "max_gap_seconds": 6, "per_minute": 6, "per_hour": 40, "new_chats_per_day": 5, "typing": false}` to `config.json`; every field is optional, and a `config.json` that cannot be read keeps the defaults. Raising a cap raises the ban risk.
+The counters are kept in `pacing.json` in the data folder, so a restart does not reset them. To change a limit, add for example `"pacing": {"min_gap_seconds": 3, "max_gap_seconds": 6, "per_minute": 6, "per_hour": 40, "new_chats_per_day": 5, "typing": false}` to `config.json`; every field is optional, gaps are capped at 30 s, and a `config.json` that cannot be read keeps the defaults. Raising a cap raises the ban risk.
 
 ## Limits
 

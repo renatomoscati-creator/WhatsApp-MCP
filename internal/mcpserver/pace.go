@@ -19,6 +19,8 @@ type ChatPresencer interface {
 	SendChatPresence(ctx context.Context, to types.JID, composing bool) error
 }
 
+var errReadOnly = errors.New("read-only mode")
+
 // NewPacer builds the daemon's pacer: state in <dataDir>/pacing.json, limits
 // from the defaults and the "pacing" object of config.json, read per action.
 func (s *Server) NewPacer() *pacing.Pacer {
@@ -36,7 +38,18 @@ func (s *Server) NewPacer() *pacing.Pacer {
 // ("Not sent", "Not changed"). to is the chat to show "typing..." in, when
 // the action is a text. Server.Pace nil: no pacing.
 func (s *Server) paced(ctx context.Context, not string, a pacing.Action, to types.JID) *mcp.CallToolResult {
+	if s.readOnly() {
+		res, _ := errResult("%s", s.readOnlyMessage())
+		return res
+	}
 	if s.Pace == nil {
+		return nil
+	}
+	// A call queued behind the send lock may outlive a switch to read-only.
+	a.Veto = func() error {
+		if s.readOnly() {
+			return errReadOnly
+		}
 		return nil
 	}
 	var typing pacing.Typing
@@ -48,6 +61,9 @@ func (s *Server) paced(ctx context.Context, not string, a pacing.Action, to type
 	switch {
 	case err == nil:
 		return nil
+	case errors.Is(err, errReadOnly):
+		res, _ := errResult("%s", s.readOnlyMessage())
+		return res
 	case errors.As(err, &ce):
 		now := s.now()
 		res, _ := errResult("%s: %s. It resets %s (in %s). Do not retry sooner: more sends only raise the ban risk.",

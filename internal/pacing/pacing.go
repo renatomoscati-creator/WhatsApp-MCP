@@ -33,10 +33,15 @@ const (
 	DefaultPerHour        = 60              // outgoing actions in any 60 min
 	DefaultNewChatsPerDay = 10              // first messages to chats never written to, in any 24 h
 	TypingPerChar         = 60 * time.Millisecond
-	TypingMin             = time.Second     // shortest "composing" before a text
-	TypingMax             = 5 * time.Second // longest: one message adds at most about this much latency
-	TypingJitter          = 0.2             // +-20% on the typing duration
-	deadlineMargin        = 5 * time.Second // typing is skipped when the request's deadline is closer than wait+margin
+	TypingMin             = time.Second      // shortest "composing" before a text
+	TypingMax             = 5 * time.Second  // longest: one message adds at most about this much latency
+	TypingJitter          = 0.2              // +-20% on the typing duration
+	GapCeiling            = 30 * time.Second // config.json cannot set a gap above this
+	pausedTimeout         = 5 * time.Second  // the "paused" presence after typing
+	// MaxDelay bounds what pacing adds to one action: the longest gap, the
+	// longest typing and the paused presence, taken as a sum to be safe.
+	MaxDelay       = GapCeiling + TypingMax + pausedTimeout
+	deadlineMargin = 5 * time.Second // typing is skipped when the request's deadline is closer than wait+margin
 )
 
 // Limits are the pacing parameters in force.
@@ -65,6 +70,7 @@ func (l Limits) With(o *config.PacingSettings) Limits {
 	if o.MaxGapSeconds > 0 {
 		l.MaxGap = time.Duration(o.MaxGapSeconds * float64(time.Second))
 	}
+	l.MinGap, l.MaxGap = min(l.MinGap, GapCeiling), min(l.MaxGap, GapCeiling)
 	if l.MaxGap < l.MinGap {
 		l.MaxGap = l.MinGap
 	}
@@ -87,6 +93,9 @@ func (l Limits) With(o *config.PacingSettings) Limits {
 type Action struct {
 	TextLen int  // characters of a text message: typing is simulated when > 0
 	NewChat bool // a first message to a chat never written to
+	// Veto, when set, runs before the wait and again just before the action is
+	// recorded; an error from it refuses the action uncounted.
+	Veto    func() error
 	GapOnly bool // waits for the gap but does not count toward the caps (history requests)
 }
 
@@ -153,7 +162,13 @@ func (p *Pacer) Admit(ctx context.Context, a Action, typing Typing) error {
 	l := p.Limits()
 	now := p.Now()
 	p.load()
+	p.clampFuture(now)
 	p.prune(now)
+	if a.Veto != nil {
+		if err := a.Veto(); err != nil {
+			return err
+		}
+	}
 	if !a.GapOnly {
 		if err := p.check(now, l, a); err != nil {
 			return err
@@ -185,7 +200,7 @@ func (p *Pacer) Admit(ctx context.Context, a Action, typing Typing) error {
 	}
 	if typ > 0 {
 		err := p.Sleep(ctx, typ)
-		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pausedTimeout)
 		if perr := typing(pctx, false); perr != nil {
 			p.log().Debug("typing indicator", "err", perr)
 		}
@@ -196,6 +211,11 @@ func (p *Pacer) Admit(ctx context.Context, a Action, typing Typing) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if a.Veto != nil {
+		if err := a.Veto(); err != nil {
+			return err
+		}
 	}
 	p.record(p.Now(), a)
 	return nil
@@ -221,6 +241,21 @@ func (p *Pacer) check(now time.Time, l Limits, a Action) *CapError {
 		return &CapError{fmt.Sprintf("%d first messages to new chats per day", l.NewChatsPerDay), p.newChats[0].Add(24 * time.Hour)}
 	}
 	return nil
+}
+
+// clampFuture pulls timestamps after now (the clock went back, or the state
+// file is wrong) to now, so a wait or a cap never lasts longer than its window.
+func (p *Pacer) clampFuture(now time.Time) {
+	if p.last.After(now) {
+		p.last = now
+	}
+	for _, ts := range [][]time.Time{p.actions, p.newChats} {
+		for i, t := range ts {
+			if t.After(now) {
+				ts[i] = now
+			}
+		}
+	}
 }
 
 func (p *Pacer) prune(now time.Time) {

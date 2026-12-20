@@ -248,3 +248,37 @@ func TestOverrides(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 }
+
+func TestFutureTimestampsAreClamped(t *testing.T) {
+	p, c := newPacer(Defaults(), 0.5)
+	p.loaded = true
+	p.last = t0.Add(24 * time.Hour) // clock went back, or a wrong state file
+	p.actions = []time.Time{t0.Add(48 * time.Hour)}
+	if err := p.Admit(context.Background(), Action{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := total(c.sleeps); got > DefaultMaxGap {
+		t.Fatalf("waited %v on a future timestamp", got)
+	}
+	if p.actions[0].After(t0.Add(DefaultMaxGap)) {
+		t.Fatalf("future action kept: %v", p.actions[0])
+	}
+}
+
+func TestGapOverridesAreClamped(t *testing.T) {
+	l := Defaults().With(&config.PacingSettings{MinGapSeconds: 5000, MaxGapSeconds: 9000})
+	if l.MinGap != GapCeiling || l.MaxGap != GapCeiling {
+		t.Fatalf("%+v", l)
+	}
+}
+
+func TestVetoRefusesUncounted(t *testing.T) {
+	p, _ := newPacer(Defaults(), 0)
+	veto := errors.New("no")
+	if err := p.Admit(context.Background(), Action{Veto: func() error { return veto }}, nil); !errors.Is(err, veto) {
+		t.Fatal(err)
+	}
+	if len(p.actions) != 0 || !p.last.IsZero() {
+		t.Fatal("a vetoed action was recorded")
+	}
+}

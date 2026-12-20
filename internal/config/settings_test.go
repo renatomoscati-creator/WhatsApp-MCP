@@ -48,3 +48,28 @@ func TestSetReadOnlyCreatesFileAndRefusesGarbage(t *testing.T) {
 		t.Fatalf("file changed: %s", b)
 	}
 }
+
+func TestSetReadOnlyOnNullFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(SettingsFile(dir), []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetReadOnly(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := LoadSettings(dir); err != nil || !s.ReadOnlyOn() {
+		t.Fatalf("%+v %v", s, err)
+	}
+}
+
+func TestLoadReadOnlyIsLenient(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(SettingsFile(dir), []byte(`{"read_only": true, "typo": 1}`), 0o600)
+	if on, err := LoadReadOnly(dir); err != nil || !on {
+		t.Fatalf("%v %v", on, err)
+	}
+	os.WriteFile(SettingsFile(dir), []byte(`{oops`), 0o600)
+	if _, err := LoadReadOnly(dir); err == nil {
+		t.Fatal("garbage read as a value")
+	}
+}

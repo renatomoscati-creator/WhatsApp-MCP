@@ -1,10 +1,7 @@
 package mcpserver
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"os"
 	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -19,15 +16,7 @@ import (
 // holds, and before any successful read the daemon is read-only. A file whose
 // other keys are wrong still gives its read_only.
 func (s *Server) readOnly() bool {
-	st, err := config.LoadSettings(s.DataDir)
-	if err != nil {
-		var lenient struct {
-			ReadOnly *bool `json:"read_only"`
-		}
-		if b, rerr := os.ReadFile(config.SettingsFile(s.DataDir)); rerr == nil && json.Unmarshal(bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF")), &lenient) == nil {
-			st, err = config.Settings{ReadOnly: lenient.ReadOnly}, nil
-		}
-	}
+	on, err := config.LoadReadOnly(s.DataDir)
 	s.roMu.Lock()
 	defer s.roMu.Unlock()
 	if err != nil {
@@ -37,7 +26,7 @@ func (s *Server) readOnly() bool {
 		s.logger().Warn("read config.json for read_only: keeping the last value", "read_only", s.roLast, "err", err)
 		return s.roLast
 	}
-	s.roKnown, s.roLast = true, st.ReadOnlyOn()
+	s.roKnown, s.roLast = true, on
 	return s.roLast
 }
 

@@ -33,6 +33,7 @@ import (
 	"github.com/vukappa4/whatsapp-mcp/internal/logx"
 	"github.com/vukappa4/whatsapp-mcp/internal/mcpserver"
 	"github.com/vukappa4/whatsapp-mcp/internal/media"
+	"github.com/vukappa4/whatsapp-mcp/internal/pacing"
 	"github.com/vukappa4/whatsapp-mcp/internal/pairpage"
 	"github.com/vukappa4/whatsapp-mcp/internal/people"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
@@ -556,11 +557,11 @@ func unlinkCmd(args []string) error {
 // modeText is "read-only" or "read-write" as config.json says; a file that
 // cannot be read is reported, the daemon then keeps its last value.
 func modeText(dataDir string) string {
-	s, err := config.LoadSettings(dataDir)
+	on, err := config.LoadReadOnly(dataDir)
 	switch {
 	case err != nil:
-		return "unknown, config.json cannot be read: " + err.Error()
-	case s.ReadOnlyOn():
+		return "unknown, config.json cannot be read (the daemon keeps its last value, read-only before any good read): " + err.Error()
+	case on:
 		return "read-only"
 	}
 	return "read-write"
@@ -749,7 +750,7 @@ func reingestCmd(args []string) error {
 func stopCmd(args []string) error {
 	var timeout time.Duration
 	cfg, _, err := flags("stop", args, func(fs *flag.FlagSet) {
-		fs.DurationVar(&timeout, "timeout", stopTimeout, "how long to wait for a clean stop before killing (a send in flight takes up to 2 minutes)")
+		fs.DurationVar(&timeout, "timeout", stopTimeout, "how long to wait for a clean stop before killing (a send in flight takes up to 3 minutes)")
 	})
 	if err != nil {
 		return err
@@ -764,8 +765,8 @@ func stopCmd(args []string) error {
 }
 
 // sendDrainTimeout is how long shutdown waits for a send in flight: a send
-// and its storage are bounded by 2 minutes.
-const sendDrainTimeout = 2*time.Minute + 10*time.Second
+// and its storage are bounded by 2 minutes, after the pacing wait (pacing.MaxDelay).
+const sendDrainTimeout = 2*time.Minute + 10*time.Second + pacing.MaxDelay
 
 // stopTimeout is how long stop and install wait for a clean stop before
 // killing: enough for a send in flight to finish.

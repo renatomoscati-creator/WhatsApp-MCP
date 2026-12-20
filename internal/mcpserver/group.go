@@ -437,9 +437,7 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 			return errResult("%s: %s", not, w.wrap(err.Error()))
 		}
 	}
-	if res := s.paced(ctx, not, pacing.Action{}, types.JID{}); res != nil {
-		return res, nil
-	}
+	reqCtx := ctx
 	// The calls run to the end on their own deadline once they started.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -449,6 +447,10 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 			return nil, err
 		}
 		return errResult("%s", msg)
+	}
+	// Paced after the local checks, so a refused call uses no slot.
+	if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
 	}
 
 	var steps []groupStep
@@ -658,11 +660,7 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	if msg := s.groupBlocked(not); msg != "" {
 		return errResult("%s", msg)
 	}
-	if act.name != "requests" {
-		if res := s.paced(ctx, not, pacing.Action{}, types.JID{}); res != nil {
-			return res, nil
-		}
-	}
+	reqCtx := ctx
 	// The calls run to the end on their own deadline once they started.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -675,6 +673,9 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	}
 	switch {
 	case act.name == "leave":
+		if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+			return res, nil
+		}
 		return s.leaveGroup(ctx, g)
 	case act.name == "add" && !g.me.IsAdmin && g.info.MemberAddMode != types.GroupMemberAddModeAllMember:
 		return errResult("%s", g.notAdmin(not, "add members"))
@@ -738,6 +739,9 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	}
 	if len(targets) == 0 {
 		return errResult("%s: %s:\n%s", not, g.label, strings.TrimRight(refusalLines(refused), "\n"))
+	}
+	if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
 	}
 
 	jids := make([]types.JID, len(targets))

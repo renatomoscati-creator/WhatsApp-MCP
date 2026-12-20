@@ -44,6 +44,27 @@ type PacingSettings struct {
 // ReadOnlyOn reports whether sending is turned off.
 func (s Settings) ReadOnlyOn() bool { return s.ReadOnly != nil && *s.ReadOnly }
 
+// LoadReadOnly returns read_only, leniently: a config.json with a bad key
+// elsewhere still gives its read_only. It fails only when the file cannot be
+// read or is not JSON.
+func LoadReadOnly(dataDir string) (bool, error) {
+	st, err := LoadSettings(dataDir)
+	if err == nil {
+		return st.ReadOnlyOn(), nil
+	}
+	b, rerr := os.ReadFile(SettingsFile(dataDir))
+	if rerr != nil {
+		return false, err
+	}
+	var l struct {
+		ReadOnly *bool `json:"read_only"`
+	}
+	if json.Unmarshal(bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF")), &l) != nil {
+		return false, err
+	}
+	return l.ReadOnly != nil && *l.ReadOnly, nil
+}
+
 // SetReadOnly sets read_only in <dataDir>\config.json, keeping every other
 // key, and replaces the file atomically (temp file, then rename). A file that
 // is not a JSON object is an error and stays untouched.
@@ -63,6 +84,9 @@ func SetReadOnly(dataDir string, on bool) error {
 		if err := json.Unmarshal(bytes.TrimPrefix(b, []byte("\xEF\xBB\xBF")), &raw); err != nil {
 			return fmt.Errorf("%s is not a JSON object, left unchanged: %w", path, err)
 		}
+	}
+	if raw == nil { // the file holds null
+		raw = map[string]json.RawMessage{}
 	}
 	raw["read_only"] = json.RawMessage(fmt.Sprint(on))
 	out, err := json.MarshalIndent(raw, "", "  ")

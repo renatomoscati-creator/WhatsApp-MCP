@@ -112,3 +112,12 @@ func TestReadOnlyFailsClosed(t *testing.T) {
 		t.Fatal("read_only ignored because of an unrelated bad key")
 	}
 }
+
+func TestReadOnlyRefusesUnknownTool(t *testing.T) {
+	e := newSendEnv(t)
+	setReadOnly(t, e, `{"read_only": true}`)
+	text, isErr := call(t, e.cs, "whatsapp_made_up", nil)
+	if !isErr || !strings.Contains(text, "read-only mode is on") {
+		t.Fatalf("%v %s", isErr, text)
+	}
+}

@@ -104,3 +104,48 @@ func TestPacingNewChatCap(t *testing.T) {
 		t.Fatalf("%v %s", isErr, text)
 	}
 }
+
+func TestRefusedGroupCallUsesNoPacingSlot(t *testing.T) {
+	l := pacing.Defaults()
+	l.MinGap, l.MaxGap, l.PerMinute = 0, 0, 1
+	g := newGroupEnv(t)
+	clk := &fakeClock{now: t0}
+	g.srv.Pace = &pacing.Pacer{Now: clk.Now, Sleep: clk.Sleep, Rand: func() float64 { return 0 }, Limits: func() pacing.Limits { return l }}
+	g.groups.calcetto(false) // not an admin: the call is refused locally
+	args := map[string]any{"chat": "Calcetto", "action": "remove", "people": []string{"+39 333 555 5555"}}
+	for i := 0; i < 3; i++ {
+		text, isErr := call(t, g.cs, toolGroupMembers, args)
+		if !isErr || strings.Contains(text, "pacing cap") {
+			t.Fatalf("call %d: %v %s", i, isErr, text)
+		}
+	}
+	g.groups.calcetto(true)
+	if text, isErr := call(t, g.cs, toolGroupMembers, args); isErr {
+		t.Fatalf("admin call after refusals: %s", text)
+	}
+}
+
+func TestReadOnlyFlippedWhileQueuedIsRefusedUncounted(t *testing.T) {
+	l := pacing.Defaults()
+	e := newSendEnv(t)
+	e.fake.onWA["393331234567"] = true
+	clk := &fakeClock{now: t0}
+	pc := &pacing.Pacer{Now: clk.Now, Rand: func() float64 { return 0 }, Limits: func() pacing.Limits { return l }}
+	pc.Sleep = func(ctx context.Context, d time.Duration) error {
+		setReadOnly(t, e, `{"read_only": true}`) // switched on while the call waits
+		return clk.Sleep(ctx, d)
+	}
+	e.srv.Pace = pc
+	send := map[string]any{"to": "+39 333 123 4567", "text": "ciao"}
+	if text, isErr := call(t, e.cs, toolSendMessage, send); isErr {
+		t.Fatal(text)
+	}
+	setReadOnly(t, e, `{"read_only": false}`)
+	text, isErr := call(t, e.cs, toolSendMessage, send) // waits for the gap, flips, must not send
+	if !isErr || !strings.Contains(text, "read-only mode is on") {
+		t.Fatalf("%v %s", isErr, text)
+	}
+	if n := len(e.fake.sends()); n != 1 {
+		t.Fatalf("sends %d", n)
+	}
+}

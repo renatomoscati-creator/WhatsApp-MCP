@@ -13,3 +13,14 @@
 ## 2026-12-20 17:40
 - feat/readonly-pacing: read-only mode (config.json read_only, CLI read-only on|off|status) and anti-ban pacing (typing 1-5 s, gap 2-5 s, caps 8/min 60/h 10 new chats/day, pacing.json). Opus gate round 1 fix-then-approve, fixes in cb5b394.
 - Headless ton E2E on live setup: read path OK (ToolSearch select of 2 tools), unapproved send denied by ask rule.
+
+## 2026-12-20 18:30
+- Shipped read-only + pacing (fork #2 037e753) and skill rule (harness #43 ec3837c) via ship-readonly-pacing.sh: built/tested PR head before merge, reinstalled daemon (backup whatsapp-mcp.prev), paired/connected/read-write.
+- Headless ton E2E: read path OK; read-only on hides send tools (0 exposed), model refused and left mode on; restored read-write.
+- Open: one interactive approved send by user (exercises typing presence live).
+
+## 2026-12-20 22:19
+- CLAUDE.md: setup-claude rule no longer names missing `~/.claude-work`; now says every Claude config folder in use. ton doctor clean.
+
+## 2026-12-20 22:40
+- Live approved send verified: interactive ton session sent text to p_594 at 22:18:27 via ask dialog (denied=false), pacing.json recorded 1 action, call took ~2 s (typing + send). No self "ton test" message in store.

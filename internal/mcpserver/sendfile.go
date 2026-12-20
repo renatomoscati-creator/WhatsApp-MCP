@@ -16,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/vukappa4/whatsapp-mcp/internal/outgoing"
+	"github.com/vukappa4/whatsapp-mcp/internal/pacing"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 )
 
@@ -102,6 +103,9 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 		}
 		return errResult("%s", msg)
 	}
+	if res := s.paced(ctx, "Not sent", pacing.Action{NewChat: r.first && r.kind == "dm"}, r.jid); res != nil {
+		return res, nil
+	}
 	up, err := s.Sender.Upload(ctx, f.Data, mediaTypes[f.Kind])
 	if err != nil {
 		return errResult("Not sent: upload of %s failed: %v", w.wrap(f.FileName), err)
@@ -180,6 +184,9 @@ func (s *Server) requestHistory(ctx context.Context, _ *mcp.CallToolRequest, in 
 			return nil, err
 		}
 		return errResult("%s", msg)
+	}
+	if res := s.paced(ctx, "Not requested", pacing.Action{GapOnly: true}, types.JID{}); res != nil {
+		return res, nil
 	}
 	if err := s.Sender.RequestHistory(ctx, anchor, count); err != nil {
 		return errResult("Not requested: %v", err)

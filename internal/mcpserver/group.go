@@ -16,6 +16,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 
 	"github.com/vukappa4/whatsapp-mcp/internal/outgoing"
+	"github.com/vukappa4/whatsapp-mcp/internal/pacing"
 	"github.com/vukappa4/whatsapp-mcp/internal/people"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 	"github.com/vukappa4/whatsapp-mcp/internal/wa"
@@ -436,6 +437,9 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 			return errResult("%s: %s", not, w.wrap(err.Error()))
 		}
 	}
+	if res := s.paced(ctx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
+	}
 	// The calls run to the end on their own deadline once they started.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -654,6 +658,11 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	if msg := s.groupBlocked(not); msg != "" {
 		return errResult("%s", msg)
 	}
+	if act.name != "requests" {
+		if res := s.paced(ctx, not, pacing.Action{}, types.JID{}); res != nil {
+			return res, nil
+		}
+	}
 	// The calls run to the end on their own deadline once they started.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -871,6 +880,9 @@ func (s *Server) groupInvite(ctx context.Context, _ *mcp.CallToolRequest, in gro
 	if msg := s.groupBlocked(not); msg != "" {
 		return errResult("%s", msg)
 	}
+	if res := s.paced(ctx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
 	link, err := s.Groups.GetGroupInviteLink(ctx, g.jid, reset)
@@ -1001,6 +1013,9 @@ func (s *Server) groupCreate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		return nobody(refused)
 	}
 
+	if res := s.paced(ctx, "Not created", pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
+	}
 	// Once the request is on the wire, a cancelled MCP request must not
 	// abandon it: the creation and its follow-ups run on their own deadline.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)

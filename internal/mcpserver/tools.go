@@ -196,6 +196,7 @@ func (s *Server) status(ctx context.Context, _ *mcp.CallToolRequest, _ statusIn)
 	var b strings.Builder
 	b.WriteString(fresh + "\n")
 	fmt.Fprintf(&b, "Profile: %s (data dir %s)\n", s.Profile, s.DataDir)
+	b.WriteString(s.modeLine() + "\n")
 	if s.Updates != nil {
 		b.WriteString(s.updateStatus() + "\n")
 	}

@@ -54,6 +54,9 @@ Usage:
                                                     with --phone by a pairing code entered on that phone
   whatsapp-mcp unlink        [--profile prod|dev]   log this linked device out of WhatsApp (daemon stopped; data kept)
   whatsapp-mcp status        [--profile prod|dev]   show pairing, daemon and data state
+  whatsapp-mcp read-only     on|off|status [--profile prod|dev]
+                                                    turn sending off (on) or on (off) in config.json; the daemon
+                                                    applies it to the next request
   whatsapp-mcp stop          [--profile prod|dev]   stop the running daemon cleanly (hard kill after --timeout)
   whatsapp-mcp reingest      [--profile prod|dev]   rebuild data.db from the raw event archive (daemon stopped)
   whatsapp-mcp import-legacy [--profile prod|dev] --messages <messages.db> --session <whatsapp.db>
@@ -111,6 +114,8 @@ func main() {
 		err = importCmd(args)
 	case "reingest":
 		err = reingestCmd(args)
+	case "read-only":
+		err = readOnlyCmd(args)
 	case "stop":
 		err = stopCmd(args)
 	case "setup-transcription":
@@ -349,6 +354,7 @@ func runCmd(args []string) error {
 	reason := "signal"
 	srv := &mcpserver.Server{DB: db, WA: client, Media: mgr, Profile: string(cfg.Profile), DataDir: cfg.DataDir, Version: version, Log: log,
 		Stop: func() { reason = "stop command"; cancel() }, Sender: client, Ingest: client.Ingestor(), Groups: client, DesktopRoots: desktop.Roots(), Updates: updates}
+	srv.Pace = srv.NewPacer()
 	if dir, err := hooks.DefaultDir(); err == nil {
 		srv.HooksDir = dir
 	}
@@ -547,6 +553,39 @@ func unlinkCmd(args []string) error {
 	return nil
 }
 
+// modeText is "read-only" or "read-write" as config.json says; a file that
+// cannot be read is reported, the daemon then keeps its last value.
+func modeText(dataDir string) string {
+	s, err := config.LoadSettings(dataDir)
+	switch {
+	case err != nil:
+		return "unknown, config.json cannot be read: " + err.Error()
+	case s.ReadOnlyOn():
+		return "read-only"
+	}
+	return "read-write"
+}
+
+// readOnlyCmd is `read-only on|off|status`: it edits read_only in the
+// profile's config.json; the running daemon reads it on every request.
+func readOnlyCmd(args []string) error {
+	if len(args) == 0 || (args[0] != "on" && args[0] != "off" && args[0] != "status") {
+		return errors.New("usage: whatsapp-mcp read-only on|off|status [--profile prod|dev]")
+	}
+	action := args[0]
+	cfg, _, err := flags("read-only", args[1:], nil)
+	if err != nil {
+		return err
+	}
+	if action != "status" {
+		if err := config.SetReadOnly(cfg.DataDir, action == "on"); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("Mode: %s (%s)\n", modeText(cfg.DataDir), config.SettingsFile(cfg.DataDir))
+	return nil
+}
+
 func statusCmd(args []string) error {
 	cfg, _, err := flags("status", args, nil)
 	if err != nil {
@@ -562,6 +601,7 @@ func statusCmd(args []string) error {
 		running = "yes, by a process this user cannot inspect (another user, or an elevated process): stop it from there"
 	}
 	fmt.Printf("Daemon:   running=%s\n", running)
+	fmt.Printf("Mode:     %s\n", modeText(cfg.DataDir))
 	fmt.Printf("Startup:  %s\n", serviceState(cfg.Profile))
 
 	paired := "no - to link: `whatsapp-mcp stop`, then `whatsapp-mcp pair`, then `whatsapp-mcp install`, each with --profile " + string(cfg.Profile) + " (INSTALL.md, Link again)"

@@ -229,6 +229,7 @@ func configure(cli *whatsmeow.Client) {
 	// instead of only what changes afterwards.
 	cli.EmitAppStateEventsOnFullSync = true
 	// Never call SendPresence or MarkRead: the phone keeps notifications and unread badges.
+	// Only SendChatPresence (typing) is used, by the send pacing.
 }
 
 func (c *Client) newWA() {

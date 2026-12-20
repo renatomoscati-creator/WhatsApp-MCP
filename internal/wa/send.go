@@ -68,6 +68,26 @@ func (c *Client) SendMessage(ctx context.Context, to types.JID, msg *waE2E.Messa
 	return m.SendMessage(ctx, to, msg, whatsmeow.SendRequestExtra{ID: types.MessageID(id)})
 }
 
+// SendChatPresence shows "typing..." (composing) or clears it (paused) in one
+// chat, for the send pacing. It never sets the account's global presence.
+func (c *Client) SendChatPresence(ctx context.Context, to types.JID, composing bool) error {
+	m, err := c.ready()
+	if err != nil {
+		return err
+	}
+	state := types.ChatPresencePaused
+	if composing {
+		state = types.ChatPresenceComposing
+	}
+	cp, ok := m.(interface {
+		SendChatPresence(context.Context, types.JID, types.ChatPresence, types.ChatPresenceMedia) error
+	})
+	if !ok {
+		return nil // a test double: no typing indicator
+	}
+	return cp.SendChatPresence(ctx, to, state, types.ChatPresenceMediaText)
+}
+
 // IsOnWhatsApp asks WhatsApp whether +digits has an account.
 func (c *Client) IsOnWhatsApp(ctx context.Context, digits string) (types.IsOnWhatsAppResponse, error) {
 	m, err := c.ready()

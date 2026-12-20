@@ -16,6 +16,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 
 	"github.com/vukappa4/whatsapp-mcp/internal/outgoing"
+	"github.com/vukappa4/whatsapp-mcp/internal/pacing"
 	"github.com/vukappa4/whatsapp-mcp/internal/people"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 	"github.com/vukappa4/whatsapp-mcp/internal/wa"
@@ -436,6 +437,7 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 			return errResult("%s: %s", not, w.wrap(err.Error()))
 		}
 	}
+	reqCtx := ctx
 	// The calls run to the end on their own deadline once they started.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -446,7 +448,6 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		}
 		return errResult("%s", msg)
 	}
-
 	var steps []groupStep
 	if name != "" {
 		steps = append(steps, groupStep{"name", "set to " + w.wrap(name), false, func(ctx context.Context) error {
@@ -489,6 +490,10 @@ func (s *Server) groupUpdate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 				return errResult("%s", g.notAdmin(not, what))
 			}
 		}
+	}
+	// Paced after every local check (group lookup, admin and lock), so a refused call uses no slot.
+	if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
 	}
 
 	var b strings.Builder
@@ -654,6 +659,7 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	if msg := s.groupBlocked(not); msg != "" {
 		return errResult("%s", msg)
 	}
+	reqCtx := ctx
 	// The calls run to the end on their own deadline once they started.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
@@ -666,6 +672,9 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	}
 	switch {
 	case act.name == "leave":
+		if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+			return res, nil
+		}
 		return s.leaveGroup(ctx, g)
 	case act.name == "add" && !g.me.IsAdmin && g.info.MemberAddMode != types.GroupMemberAddModeAllMember:
 		return errResult("%s", g.notAdmin(not, "add members"))
@@ -729,6 +738,9 @@ func (s *Server) groupMembers(ctx context.Context, _ *mcp.CallToolRequest, in gr
 	}
 	if len(targets) == 0 {
 		return errResult("%s: %s:\n%s", not, g.label, strings.TrimRight(refusalLines(refused), "\n"))
+	}
+	if res := s.paced(reqCtx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
 	}
 
 	jids := make([]types.JID, len(targets))
@@ -871,6 +883,9 @@ func (s *Server) groupInvite(ctx context.Context, _ *mcp.CallToolRequest, in gro
 	if msg := s.groupBlocked(not); msg != "" {
 		return errResult("%s", msg)
 	}
+	if res := s.paced(ctx, not, pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)
 	defer cancel()
 	link, err := s.Groups.GetGroupInviteLink(ctx, g.jid, reset)
@@ -1001,6 +1016,9 @@ func (s *Server) groupCreate(ctx context.Context, _ *mcp.CallToolRequest, in gro
 		return nobody(refused)
 	}
 
+	if res := s.paced(ctx, "Not created", pacing.Action{}, types.JID{}); res != nil {
+		return res, nil
+	}
 	// Once the request is on the wire, a cancelled MCP request must not
 	// abandon it: the creation and its follow-ups run on their own deadline.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendTimeout)

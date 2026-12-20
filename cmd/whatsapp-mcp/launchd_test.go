@@ -92,7 +92,7 @@ func TestLaunchdPlist(t *testing.T) {
 	keep, _ := root["KeepAlive"].(map[string]any)
 	env, _ := root["EnvironmentVariables"].(map[string]any)
 	for k, want := range map[string]any{
-		"Label": "io.github.vukappa4.whatsapp-mcp.dev", "RunAtLoad": true, "ThrottleInterval": "60", "ExitTimeOut": "160",
+		"Label": "io.github.vukappa4.whatsapp-mcp.dev", "RunAtLoad": true, "ThrottleInterval": "60", "ExitTimeOut": "200",
 		"WorkingDirectory": "/Users/a&b/Library/Application Support/WhatsAppMCP/bin-dev", "ProcessType": "Interactive",
 	} {
 		if root[k] != want {

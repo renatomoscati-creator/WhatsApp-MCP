@@ -19,6 +19,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/vukappa4/whatsapp-mcp/internal/pacing"
 	"github.com/vukappa4/whatsapp-mcp/internal/people"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 	"github.com/vukappa4/whatsapp-mcp/internal/wa"
@@ -793,6 +794,9 @@ func (s *Server) sendMessage(ctx context.Context, _ *mcp.CallToolRequest, in sen
 			return errResult("Not sent: %v", err)
 		}
 		return errResult("%s", msg)
+	}
+	if res := s.paced(ctx, "Not sent", pacing.Action{TextLen: len([]rune(in.Text)), NewChat: r.first && r.kind == "dm"}, r.jid); res != nil {
+		return res, nil
 	}
 	m := &waE2E.Message{Conversation: proto.String(in.Text)}
 	if ci != nil {

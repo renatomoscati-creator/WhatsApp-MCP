@@ -22,6 +22,7 @@ import (
 	"github.com/vukappa4/whatsapp-mcp/internal/logx"
 	"github.com/vukappa4/whatsapp-mcp/internal/media"
 	"github.com/vukappa4/whatsapp-mcp/internal/outgoing"
+	"github.com/vukappa4/whatsapp-mcp/internal/pacing"
 	"github.com/vukappa4/whatsapp-mcp/internal/store"
 	"github.com/vukappa4/whatsapp-mcp/internal/updatecheck"
 	"github.com/vukappa4/whatsapp-mcp/internal/wa"
@@ -71,6 +72,13 @@ type Server struct {
 	// Updates names a newer release at the top of every result; nil: never.
 	Updates UpdateSource
 
+	// Pace slows and caps every outgoing action (NewPacer); nil: no pacing.
+	Pace *pacing.Pacer
+
+	roMu    sync.Mutex // guards roKnown and roLast: the last good read of read_only
+	roKnown bool
+	roLast  bool
+
 	sendMu   sync.Mutex  // one send at a time: idempotency keys stay exact
 	closing  atomic.Bool // the daemon is stopping: new sends are refused (Drain)
 	gapCache gapCache
@@ -97,7 +105,7 @@ func (s *Server) NewMCP() *mcp.Server {
 		Logger:       logx.Quiet(s.Log), // per-request SDK chatter at debug
 	})
 	// updateLine is outermost: it also sees the answer to a panic.
-	srv.AddReceivingMiddleware(s.updateLine, s.recoverPanics, s.requireReceipt)
+	srv.AddReceivingMiddleware(s.updateLine, s.recoverPanics, s.readOnlyGuard, s.requireReceipt)
 	s.addTools(srv)
 	return srv
 }

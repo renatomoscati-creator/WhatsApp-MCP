@@ -63,6 +63,20 @@ You do not have to remember it: the daemon checks for a newer release once a day
 - The MCP endpoint listens only on `127.0.0.1` and needs a random token that only your user can read.
 - `whatsapp_send_file` and a group photo read only from your usual folders (Desktop, Documents, Downloads, Pictures, Videos or Movies, Music, OneDrive, iCloud Drive) and refuse keys, credentials and databases even there.
 
+## Read-only mode
+
+Set `"read_only": true` in `config.json` in the profile's data folder, or run `whatsapp-mcp read-only on` (`off` to allow sending again, `status` to see it; `--profile prod|dev`). The daemon lists and runs only the read tools: every other call is refused with a message that names the file. It reads the file on every request, so a change applies to the next call, with no restart. If `config.json` cannot be read, the last known value holds; before any successful read the daemon stays read-only. `whatsapp_status` and `whatsapp-mcp status` show `Mode: read-only` or `Mode: read-write`.
+
+## Pacing
+
+To look less like a bot, the daemon paces everything it sends to WhatsApp (texts, files, voice notes, group changes, history requests), whatever the client asks:
+
+- A text shows "typing..." in the chat for about 60 ms per character (1 to 5 s, 20% random jitter), then sends. It counts inside the gap below, and is skipped when the request's deadline is too close.
+- At least 2 to 5 s (random) between two actions. An action that comes early waits; it is not refused.
+- At most 8 actions per minute, 60 per hour and 10 first messages to people you never wrote to per day (rolling windows). Over a cap the call is refused with the cap, when it resets and "do not retry sooner". History requests wait for the gap but do not count toward the caps.
+
+The counters are kept in `pacing.json` in the data folder, so a restart does not reset them. To change a limit, add for example `"pacing": {"min_gap_seconds": 3, "max_gap_seconds": 6, "per_minute": 6, "per_hour": 40, "new_chats_per_day": 5, "typing": false}` to `config.json`; every field is optional, gaps are capped at 30 s, and a `config.json` that cannot be read keeps the defaults. Raising a cap raises the ban risk.
+
 ## Limits
 
 - **Unofficial client.** This is not an official WhatsApp product. WhatsApp can ban accounts that use unofficial clients. The risk is low for personal use. Never use it for bulk or unsolicited messages.

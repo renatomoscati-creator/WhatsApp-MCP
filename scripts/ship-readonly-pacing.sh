@@ -23,8 +23,12 @@ clean_main "$WZPP" || die "$WZPP is not a clean main checkout"
 clean_main "$HARNESS" || die "$HARNESS is not a clean main checkout"
 HEAD_SHA="$(git -C "$SRC" rev-parse HEAD)"
 [ "$(gh pr view "$FORK_PR" --repo "$F_REPO" --json headRefOid --jq .headRefOid)" = "$HEAD_SHA" ] || die "fork PR head is not $SRC HEAD"
+# GitHub reports UNKNOWN for a while after a push: wait it out, fail only on a real answer
 for pr in "$F_REPO:$FORK_PR" "$H_REPO:$HARNESS_PR"; do
-  [ "$(gh pr view "${pr#*:}" --repo "${pr%%:*}" --json mergeable --jq .mergeable)" = MERGEABLE ] || die "PR $pr not mergeable"
+  for _ in $(seq 1 15); do
+    M="$(gh pr view "${pr#*:}" --repo "${pr%%:*}" --json mergeable --jq .mergeable)"; [ "$M" = UNKNOWN ] || break; sleep 2
+  done
+  [ "$M" = MERGEABLE ] || die "PR $pr is $M, not MERGEABLE"
 done
 grep -q 'Paired:   yes' <<<"$("$EXE" status 2>&1)" || die "daemon not paired"
 

@@ -6,7 +6,7 @@
 # Rollback: "$HOME/Library/Application Support/WhatsAppMCP/whatsapp-mcp.prev" install, then gh pr revert on each PR.
 set -euo pipefail
 
-FORK_PR="${1:?fork PR number}"; HARNESS_PR="${2:?harness PR number}"
+FORK_PR="${1:-2}"; HARNESS_PR="${2:-43}"   # defaults: WhatsApp-MCP #2, ton-harness #43
 SRC="$(cd "$(dirname "$0")/.." && pwd)"                                      # checkout holding this script (PR head)
 WZPP="$(git -C "$SRC" worktree list --porcelain | awk '/^worktree /{print $2; exit}')"  # main checkout of the fork
 HARNESS="${TON_HARNESS:-$HOME/ton-harness}"
